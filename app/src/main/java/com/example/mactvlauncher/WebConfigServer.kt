@@ -16,6 +16,13 @@ class WebConfigServer(
 ) : NanoHTTPD("0.0.0.0", port) {
 
     override fun serve(session: IHTTPSession): Response {
+        if (session.method == Method.GET && session.uri == "/backup") {
+            val json = prefs.exportBackupJson()
+            val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+            resp.addHeader("Content-Disposition", "attachment; filename=\"mactv-backup.json\"")
+            return resp
+        }
+
         if (session.method == Method.POST) {
             val files = HashMap<String, String>()
             try {
@@ -30,6 +37,7 @@ class WebConfigServer(
                     params["maxDock"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveMaxDockApps(it) }
                     params["dockAlpha"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveDockAlpha(it / 100f) }
                     params["themeIndex"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveThemeIndex(it) }
+                    params["autoLaunchPackage"]?.firstOrNull()?.let { prefs.saveAutoLaunchPackage(it) }
 
                     prefs.saveShowWeather(params["showWeather"] != null)
                     prefs.saveShowClock(params["showClock"] != null)
@@ -37,6 +45,7 @@ class WebConfigServer(
                     prefs.saveShowSystemWidget(params["showSystemWidget"] != null)
                     prefs.saveShowDockLabels(params["showDockLabels"] != null)
                     prefs.saveFastMode(params["fastMode"] != null)
+                    prefs.saveAlwaysOnServer(params["alwaysOnServer"] != null)
 
                     params["dockOrder"]?.firstOrNull()?.let { raw ->
                         val list = raw.split(",").filter { it.isNotBlank() }
@@ -52,9 +61,23 @@ class WebConfigServer(
                         onConfigUpdated()
                     }
                 }
+                "/random-wallpaper" -> {
+                    if (downloadRandomWallpaperSync(prefs)) {
+                        onConfigUpdated()
+                    }
+                }
                 "/reset-wallpaper" -> {
                     prefs.clearCustomWallpaper()
                     onConfigUpdated()
+                }
+                "/restore" -> {
+                    val tempPath = files["backup"]
+                    if (tempPath != null) {
+                        val text = runCatching { File(tempPath).readText() }.getOrNull()
+                        if (text != null && prefs.importBackupJson(text)) {
+                            onConfigUpdated()
+                        }
+                    }
                 }
                 "/unhide-all" -> {
                     prefs.saveHidden(emptyList())
@@ -85,8 +108,8 @@ class WebConfigServer(
             .replace("\"", "\\\"")
             .replace("\n", " ")
             .replace("\r", "")
-            .replace("<", "<")
-            .replace(">", ">")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
     }
 
     private fun buildHtml(showToast: Boolean): String {
@@ -100,6 +123,14 @@ class WebConfigServer(
         }
         val dockJs = cfg.dockPackages.joinToString(",") { pkg ->
             """"${escapeJs(pkg)}""""
+        }
+
+        val autoLaunchOptions = buildString {
+            append("""<option value="">Выключен (обычный старт)</option>""")
+            apps.forEach { app ->
+                val sel = if (cfg.autoLaunchPackage == app.packageName) "selected" else ""
+                append("""<option value="${escapeJs(app.packageName)}" $sel>${escapeJs(app.name)}</option>""")
+            }
         }
 
         val themeSwatches = listOf(
@@ -130,7 +161,7 @@ class WebConfigServer(
         } else ""
 
         val toastHtml = if (showToast) {
-            """<div id="toast" class="toast">✅ Настройки применены на ТВ</div>"""
+            """<div id="toast" class="toast">✅ Готово и применено на ТВ</div>"""
         } else ""
 
         return """
@@ -179,7 +210,7 @@ class WebConfigServer(
                     margin: 0 0 14px;
                     font-weight: 600;
                 }
-                input[type="text"] {
+                input[type="text"], select {
                     width: 100%;
                     padding: 13px 14px;
                     border-radius: 12px;
@@ -190,7 +221,7 @@ class WebConfigServer(
                     outline: none;
                     margin-bottom: 14px;
                 }
-                input[type="text"]:focus { border-color: #0a84ff; }
+                input[type="text"]:focus, select:focus { border-color: #0a84ff; }
                 .slider-block { margin-bottom: 16px; }
                 .slider-head {
                     display: flex;
@@ -199,11 +230,7 @@ class WebConfigServer(
                     margin-bottom: 8px;
                 }
                 .slider-val { color: #0a84ff; font-weight: 600; }
-                input[type="range"] {
-                    width: 100%;
-                    accent-color: #0a84ff;
-                    height: 6px;
-                }
+                input[type="range"] { width: 100%; accent-color: #0a84ff; height: 6px; }
                 .row-toggle {
                     display: flex;
                     align-items: center;
@@ -257,11 +284,7 @@ class WebConfigServer(
                     font-size: 14px;
                     color: #ccc;
                 }
-                .dock-list, .all-apps-list {
-                    display: flex;
-                    flex-direction: column;
-                    gap: 8px;
-                }
+                .dock-list, .all-apps-list { display: flex; flex-direction: column; gap: 8px; }
                 .all-apps-list { max-height: 260px; overflow-y: auto; margin-top: 10px; }
                 .app-item {
                     display: flex;
@@ -274,46 +297,32 @@ class WebConfigServer(
                 }
                 .app-actions { display: flex; gap: 6px; }
                 .mini-btn {
-                    background: #323244;
-                    color: #fff;
-                    border: none;
-                    border-radius: 8px;
-                    padding: 6px 10px;
-                    font-size: 14px;
-                    font-weight: 600;
+                    background: #323244; color: #fff; border: none;
+                    border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600;
                 }
                 .mini-btn.add { background: #0a84ff; }
                 .mini-btn.del { background: rgba(255, 69, 58, 0.25); color: #ff6961; }
 
                 .btn {
-                    width: 100%;
-                    padding: 15px;
-                    border: none;
-                    border-radius: 14px;
-                    background: #0a84ff;
-                    color: #fff;
-                    font-size: 16px;
-                    font-weight: 700;
-                    cursor: pointer;
+                    display: block; text-align: center; text-decoration: none;
+                    width: 100%; padding: 15px; border: none; border-radius: 14px;
+                    background: #0a84ff; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
                 }
                 .btn.secondary { background: #2c2c3a; }
+                .btn.purple { background: #5e5ce6; margin-top: 10px; }
                 .btn.danger { background: rgba(255, 69, 58, 0.2); color: #ff6961; }
 
                 .save-bar {
-                    position: fixed;
-                    bottom: 0; left: 0; right: 0;
+                    position: fixed; bottom: 0; left: 0; right: 0;
                     padding: 14px 16px 22px;
-                    background: rgba(11, 11, 16, 0.9);
+                    background: rgba(11, 11, 16, 0.92);
                     backdrop-filter: blur(12px);
                     border-top: 1px solid rgba(255,255,255,0.08);
                 }
                 .toast {
-                    position: fixed;
-                    top: 16px; left: 50%; transform: translateX(-50%);
-                    background: #30d158; color: #000;
-                    padding: 10px 18px; border-radius: 20px;
-                    font-weight: 700; font-size: 14px; z-index: 99;
-                    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+                    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+                    background: #30d158; color: #000; padding: 10px 18px;
+                    border-radius: 20px; font-weight: 700; font-size: 14px; z-index: 99;
                 }
             </style>
         </head>
@@ -321,7 +330,7 @@ class WebConfigServer(
             $toastHtml
             <div class="header">
                 <h1>MacTV Control</h1>
-                <span class="badge">v2.1 Online</span>
+                <span class="badge">v2.4 Online</span>
             </div>
 
             <div class="card">
@@ -331,6 +340,9 @@ class WebConfigServer(
                         <input type="file" name="wallpaper" accept="image/*" required style="width:100%;color:#fff;">
                     </label>
                     <button class="btn" type="submit">Загрузить свои обои</button>
+                </form>
+                <form action="/random-wallpaper" method="POST">
+                    <button class="btn purple" type="submit">🎲 Случайные красивые обои (HD)</button>
                 </form>
                 $resetWpBtn
             </div>
@@ -365,7 +377,7 @@ class WebConfigServer(
                 </div>
 
                 <div class="card">
-                    <p class="card-title">🧩 Виджеты и Скорость</p>
+                    <p class="card-title">🧩 Виджеты и Система</p>
                     <input type="text" name="city" value="${escapeJs(cfg.city)}" placeholder="Город для погоды">
 
                     <label class="row-toggle">
@@ -385,9 +397,16 @@ class WebConfigServer(
                         <span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span>
                     </label>
                     <label class="row-toggle">
+                        <span>🌐 Веб-сервер всегда включён</span>
+                        <span class="switch"><input type="checkbox" name="alwaysOnServer" ${if (cfg.alwaysOnServer) "checked" else ""}><span class="slider-sw"></span></span>
+                    </label>
+                    <label class="row-toggle">
                         <span>🚀 Режим «Ракета» (без анимаций)</span>
                         <span class="switch"><input type="checkbox" name="fastMode" ${if (cfg.fastMode) "checked" else ""}><span class="slider-sw"></span></span>
                     </label>
+
+                    <p class="card-title" style="margin-top:16px;">⚡ Автозапуск при старте (доп. настройка)</p>
+                    <select name="autoLaunchPackage">$autoLaunchOptions</select>
                 </div>
 
                 <div class="card">
@@ -403,7 +422,17 @@ class WebConfigServer(
                 </div>
             </form>
 
-            $hiddenBtn
+            <div class="card">
+                <p class="card-title">📦 Бэкап настроек</p>
+                <a class="btn secondary" href="/backup" style="margin-bottom:12px;">⬇️ Скачать бэкап (JSON)</a>
+                <form action="/restore" method="POST" enctype="multipart/form-data">
+                    <label class="file-box">
+                        <input type="file" name="backup" accept=".json,application/json" required style="width:100%;color:#fff;">
+                    </label>
+                    <button class="btn secondary" type="submit">⬆️ Восстановить из бэкапа</button>
+                </form>
+                $hiddenBtn
+            </div>
 
             <script>
                 var allApps = [$allAppsJs];
