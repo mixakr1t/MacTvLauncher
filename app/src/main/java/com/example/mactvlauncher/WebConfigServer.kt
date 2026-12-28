@@ -13,7 +13,7 @@ class WebConfigServer(
     private val allAppsProvider: () -> List<AppItem>,
     private val onConfigUpdated: () -> Unit,
     port: Int = 8765
-) : NanoHTTPD(port) {
+) : NanoHTTPD("0.0.0.0", port) {
 
     override fun serve(session: IHTTPSession): Response {
         if (session.method == Method.POST) {
@@ -85,8 +85,8 @@ class WebConfigServer(
             .replace("\"", "\\\"")
             .replace("\n", " ")
             .replace("\r", "")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
+            .replace("<", "<")
+            .replace(">", ">")
     }
 
     private fun buildHtml(showToast: Boolean): String {
@@ -321,7 +321,7 @@ class WebConfigServer(
             $toastHtml
             <div class="header">
                 <h1>MacTV Control</h1>
-                <span class="badge">v2.0 Online</span>
+                <span class="badge">v2.1 Online</span>
             </div>
 
             <div class="card">
