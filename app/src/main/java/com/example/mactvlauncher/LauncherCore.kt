@@ -8,6 +8,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.media.tv.TvContract
+import android.media.tv.TvInputInfo
+import android.media.tv.TvInputManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -18,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URL
@@ -27,6 +31,20 @@ data class AppItem(
     val name: String,
     val packageName: String,
     val icon: Bitmap
+)
+
+data class WeatherData(
+    val temp: String,
+    val condition: String,
+    val icon: String,
+    val city: String,
+    val code: Int = -1
+)
+
+data class TvSourceItem(
+    val id: String,
+    val label: String,
+    val type: Int
 )
 
 data class LauncherConfig(
@@ -180,6 +198,38 @@ fun launchApp(context: Context, packageName: String) {
     }
 }
 
+fun loadTvSources(context: Context): List<TvSourceItem> {
+    return try {
+        val tvManager = context.getSystemService(Context.TV_INPUT_SERVICE) as? TvInputManager
+            ?: return emptyList()
+        tvManager.tvInputList
+            .filter { it.isPassthroughInput }
+            .map { info ->
+                val customLabel = info.loadCustomLabel(context)?.toString()
+                val baseLabel = info.loadLabel(context)?.toString() ?: "Источник"
+                val label = if (!customLabel.isNullOrBlank() && customLabel != baseLabel) {
+                    "$baseLabel ($customLabel)"
+                } else {
+                    baseLabel
+                }
+                TvSourceItem(id = info.id, label = label, type = info.type)
+            }
+            .sortedBy { it.label }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+fun switchTvSource(context: Context, inputId: String) {
+    try {
+        val uri = TvContract.buildChannelUriForPassthroughInput(inputId)
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {}
+}
+
 fun openSystemSettings(context: Context) {
     try {
         context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -226,22 +276,52 @@ private fun drawableToBitmap(drawable: Drawable): Bitmap {
     return bmp
 }
 
-suspend fun fetchWeather(city: String): String = withContext(Dispatchers.IO) {
+private fun httpGet(urlStr: String): String {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 8000
+        readTimeout = 8000
+        requestMethod = "GET"
+        setRequestProperty("User-Agent", "MacTvLauncher/2.3")
+    }
+    return conn.inputStream.bufferedReader().use { it.readText() }
+}
+
+private fun mapWeatherCode(code: Int): Pair<String, String> = when (code) {
+    0 -> "☀️" to "Ясно"
+    1, 2 -> "⛅" to "Малооблачно"
+    3 -> "☁️" to "Пасмурно"
+    45, 48 -> "🌫" to "Туман"
+    51, 53, 55, 56, 57 -> "🌦" to "Морось"
+    61, 63, 65, 66, 67, 80, 81, 82 -> "🌧" to "Дождь"
+    71, 73, 75, 77, 85, 86 -> "❄️" to "Снег"
+    95, 96, 99 -> "⛈" to "Гроза"
+    else -> "🌤" to "Облачно"
+}
+
+suspend fun fetchWeatherData(city: String): WeatherData = withContext(Dispatchers.IO) {
     try {
-        val enc = URLEncoder.encode(city, "UTF-8")
+        val enc = URLEncoder.encode(city.ifBlank { "Санкт-Петербург" }, "UTF-8")
         val geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name=$enc&count=1&language=ru"
-        val geoJson = JSONObject(URL(geoUrl).readText())
-        val first = geoJson.getJSONArray("results").getJSONObject(0)
+        val geoJson = JSONObject(httpGet(geoUrl))
+        val results = geoJson.optJSONArray("results")
+        if (results == null || results.length() == 0) {
+            return@withContext WeatherData("--°", "Город не найден", "❓", city, -1)
+        }
+        val first = results.getJSONObject(0)
         val lat = first.getDouble("latitude")
         val lon = first.getDouble("longitude")
+        val resolvedName = first.optString("name", city)
 
-        val wUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true"
-        val wJson = JSONObject(URL(wUrl).readText())
-        val temp = wJson.getJSONObject("current_weather").getDouble("temperature").toInt()
+        val wUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,weather_code"
+        val wJson = JSONObject(httpGet(wUrl))
+        val current = wJson.getJSONObject("current")
+        val temp = current.getDouble("temperature_2m").toInt()
+        val code = current.optInt("weather_code", 0)
+        val (icon, cond) = mapWeatherCode(code)
         val sign = if (temp > 0) "+" else ""
-        "$sign${temp}°C • $city"
+        WeatherData(temp = "$sign${temp}°", condition = cond, icon = icon, city = resolvedName, code = code)
     } catch (e: Exception) {
-        "Нет сети • $city"
+        WeatherData("--°", "Нет сети", "📡", city, -1)
     }
 }
 
