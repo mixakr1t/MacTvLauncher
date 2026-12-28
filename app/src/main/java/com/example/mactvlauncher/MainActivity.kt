@@ -1,6 +1,7 @@
 package com.example.mactvlauncher
 
 import android.graphics.BitmapFactory
+import android.media.tv.TvInputInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -72,7 +73,6 @@ private val ThemeGradients = listOf(
     listOf(Color(0xFF2B1055), Color(0xFF753A88), Color(0xFFCC2B5E), Color(0xFF1C1026))
 )
 
-// Обработка пульта: защита от ложного клика при отпускании OK + перехват стрелок в режиме перемещения
 fun Modifier.tvClickable(
     enabled: Boolean = true,
     onClick: () -> Unit,
@@ -90,7 +90,6 @@ fun Modifier.tvClickable(
             if (!enabled) return@onPreviewKeyEvent false
             val keyCode = event.nativeKeyEvent.keyCode
 
-            // Если иконка "захвачена" в режиме перемещения — стрелки двигают её
             if (onMove != null && event.type == KeyEventType.KeyDown) {
                 when (keyCode) {
                     AndroidKeyEvent.KEYCODE_DPAD_LEFT -> { onMove(-1, 0); return@onPreviewKeyEvent true }
@@ -132,7 +131,6 @@ fun Modifier.tvClickable(
                 KeyEventType.KeyUp -> {
                     longPressJob?.cancel()
                     longPressJob = null
-                    // Срабатывает ТОЛЬКО если нажатие началось именно на этой кнопке
                     if (keyDownHere && !longPressTriggered) {
                         onClick()
                     }
@@ -155,7 +153,8 @@ fun MacTvLauncherApp() {
 
     var config by remember { mutableStateOf(prefs.load()) }
     var allApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
-    var weatherText by remember { mutableStateOf("Загрузка...") }
+    var tvSources by remember { mutableStateOf<List<TvSourceItem>>(emptyList()) }
+    var weather by remember { mutableStateOf(WeatherData("...", "Обновление", "🌤", config.city)) }
     var systemText by remember { mutableStateOf("") }
     var currentTime by remember { mutableStateOf("") }
     var currentDate by remember { mutableStateOf("") }
@@ -163,17 +162,18 @@ fun MacTvLauncherApp() {
 
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showSources by remember { mutableStateOf(false) }
     var dockActionApp by remember { mutableStateOf<AppItem?>(null) }
     var drawerActionApp by remember { mutableStateOf<AppItem?>(null) }
 
-    // Режим перемещения для Дока и для Всех приложений
     var isDockReorderMode by remember { mutableStateOf(false) }
     var grabbedDockPkg by remember { mutableStateOf<String?>(null) }
 
     var isDrawerReorderMode by remember { mutableStateOf(false) }
     var grabbedDrawerPkg by remember { mutableStateOf<String?>(null) }
 
-    val homeInteractive = !showAllApps && !showSettings && dockActionApp == null && drawerActionApp == null
+    val homeInteractive = !showAllApps && !showSettings && !showSources &&
+        dockActionApp == null && drawerActionApp == null
 
     LaunchedEffect(homeInteractive) {
         if (homeInteractive && !isDockReorderMode) {
@@ -184,6 +184,7 @@ fun MacTvLauncherApp() {
 
     LaunchedEffect(Unit) {
         allApps = loadInstalledApps(context)
+        tvSources = loadTvSources(context)
         if (config.dockPackages.isEmpty() && allApps.isNotEmpty()) {
             val defaultDock = allApps.take(5).map { it.packageName }
             prefs.saveDock(defaultDock)
@@ -209,9 +210,12 @@ fun MacTvLauncherApp() {
         }
     }
 
+    // Автообновление погоды (если нет сети при старте — повторяет через 10 сек, иначе раз в 20 минут)
     LaunchedEffect(config.city, config.showWeather) {
-        if (config.showWeather) {
-            weatherText = fetchWeather(config.city)
+        while (config.showWeather) {
+            val result = fetchWeatherData(config.city)
+            weather = result
+            delay(if (result.code == -1) 10_000L else 20 * 60 * 1000L)
         }
     }
 
@@ -241,6 +245,7 @@ fun MacTvLauncherApp() {
         when {
             dockActionApp != null -> dockActionApp = null
             drawerActionApp != null -> drawerActionApp = null
+            showSources -> showSources = false
             grabbedDockPkg != null -> grabbedDockPkg = null
             isDockReorderMode -> isDockReorderMode = false
             grabbedDrawerPkg != null -> grabbedDrawerPkg = null
@@ -255,7 +260,6 @@ fun MacTvLauncherApp() {
         if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
     }
 
-    // Сортировка всех приложений с учётом пользовательского порядка
     val visibleApps = remember(allApps, config.hiddenPackages, config.allAppsOrder) {
         val filtered = allApps.filter { !config.hiddenPackages.contains(it.packageName) }
         if (config.allAppsOrder.isEmpty()) {
@@ -290,7 +294,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 2. Верхняя панель
+        // 2. Верхняя панель (Погода в стиле Яндекс + Часы + ОЗУ | HDMI + Настройки)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -300,9 +304,7 @@ fun MacTvLauncherApp() {
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (config.showWeather) {
-                    GlassWidget(alpha = config.dockAlpha) {
-                        Text(weatherText, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                    }
+                    WeatherCardWidget(weather = weather, alpha = config.dockAlpha)
                 }
                 if (config.showClock) {
                     GlassWidget(alpha = config.dockAlpha) {
@@ -319,18 +321,30 @@ fun MacTvLauncherApp() {
                 }
             }
 
-            DockIconButton(
-                boxSizeDp = 54,
-                fastMode = config.fastMode,
-                enabled = homeInteractive && !isDockReorderMode,
-                onClick = { showSettings = true }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "Настройки",
-                    tint = Color.White,
-                    modifier = Modifier.size(26.dp)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                TopPillButton(
+                    text = "📺 HDMI",
+                    enabled = homeInteractive && !isDockReorderMode,
+                    fastMode = config.fastMode,
+                    onClick = {
+                        tvSources = loadTvSources(context)
+                        showSources = true
+                    }
                 )
+
+                DockIconButton(
+                    boxSizeDp = 54,
+                    fastMode = config.fastMode,
+                    enabled = homeInteractive && !isDockReorderMode,
+                    onClick = { showSettings = true }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Настройки",
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
         }
 
@@ -427,7 +441,6 @@ fun MacTvLauncherApp() {
                                         val target = idx + dx
                                         if (target in 0..list.lastIndex) {
                                             Collections.swap(list, idx, target)
-                                            // Сохраняем также скрытые за лимитом maxDockApps элементы, если были
                                             val rest = config.dockPackages.filter { !list.contains(it) }
                                             prefs.saveDock(list + rest)
                                             config = prefs.load()
@@ -506,7 +519,19 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 5. Единое меню для иконки В ДОКЕ
+        // 5. Красивый выбор источника (HDMI 1, HDMI 2, AV...)
+        if (showSources) {
+            SourcePickerDialog(
+                sources = tvSources,
+                onSelect = { source ->
+                    showSources = false
+                    switchTvSource(context, source.id)
+                },
+                onClose = { showSources = false }
+            )
+        }
+
+        // 6. Единое меню для иконки В ДОКЕ
         dockActionApp?.let { app ->
             ActionMenuDialog(
                 title = app.name,
@@ -533,7 +558,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 6. Единое меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
+        // 7. Единое меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -568,7 +593,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 7. Настройки
+        // 8. Настройки
         if (showSettings) {
             SettingsOverlay(
                 config = config,
@@ -580,6 +605,153 @@ fun MacTvLauncherApp() {
                     openSystemSettings(context)
                 },
                 onClose = { showSettings = false }
+            )
+        }
+    }
+}
+
+// Красивый виджет погоды в стиле Яндекс Погоды
+@Composable
+fun WeatherCardWidget(weather: WeatherData, alpha: Float) {
+    val bgColors = when (weather.code) {
+        0 -> listOf(Color(0xFF1E88E5).copy(alpha = alpha + 0.15f), Color(0xFFF57C00).copy(alpha = alpha))
+        1, 2 -> listOf(Color(0xFF283593).copy(alpha = alpha + 0.15f), Color(0xFF0288D1).copy(alpha = alpha))
+        61, 63, 65, 80, 81, 82, 95, 96, 99 -> listOf(Color(0xFF1A237E).copy(alpha = alpha + 0.15f), Color(0xFF37474F).copy(alpha = alpha))
+        71, 73, 75, 77, 85, 86 -> listOf(Color(0xFF37474F).copy(alpha = alpha + 0.15f), Color(0xFF546E7A).copy(alpha = alpha))
+        else -> listOf(Color(0xFF1A1A28).copy(alpha = alpha + 0.1f), Color(0xFF26263A).copy(alpha = alpha))
+    }
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.horizontalGradient(bgColors))
+            .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(20.dp))
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(text = weather.icon, fontSize = 32.sp)
+        Column {
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = weather.temp,
+                    color = Color.White,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = weather.condition,
+                    color = Color(0xEEFFFFFF),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
+            }
+            Text(
+                text = weather.city,
+                color = Color(0xBBFFFFFF),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun TopPillButton(
+    text: String,
+    enabled: Boolean,
+    fastMode: Boolean,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale = if (fastMode) {
+        if (focused && enabled) 1.06f else 1f
+    } else {
+        animateFloatAsState(if (focused && enabled) 1.08f else 1f, label = "pillScale").value
+    }
+
+    Box(
+        modifier = Modifier
+            .scale(scale)
+            .height(54.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (focused && enabled) Color(0xFF0A84FF) else Color(0x55181824))
+            .border(
+                width = if (focused && enabled) 2.dp else 1.dp,
+                color = if (focused && enabled) Color.White else Color(0x33FFFFFF),
+                shape = RoundedCornerShape(16.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 18.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun SourcePickerDialog(
+    sources: List<TvSourceItem>,
+    onSelect: (TvSourceItem) -> Unit,
+    onClose: () -> Unit
+) {
+    val firstFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { firstFocus.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC0A0A10)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .width(460.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF1A1A26))
+                .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(24.dp))
+                .padding(26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("📺 Источники сигнала", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            Text("Выбери вход (HDMI / AV)", color = Color.Gray, fontSize = 14.sp)
+
+            if (sources.isEmpty()) {
+                Text(
+                    text = "Внешние HDMI-входы не обнаружены (обычно доступно на встроенном Android TV, а не на приставке).",
+                    color = Color(0xFFB0B0C0),
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+            } else {
+                sources.forEachIndexed { idx, src ->
+                    val icon = when (src.type) {
+                        TvInputInfo.TYPE_HDMI -> "🔌"
+                        TvInputInfo.TYPE_COMPOSITE, TvInputInfo.TYPE_COMPONENT -> "🟡"
+                        else -> "📺"
+                    }
+                    SettingsButton(
+                        text = "$icon  ${src.label}",
+                        fullWidth = true,
+                        modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                        onClick = { onSelect(src) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            SettingsButton(
+                text = "Закрыть",
+                fullWidth = true,
+                modifier = if (sources.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
+                onClick = onClose
             )
         }
     }
@@ -870,7 +1042,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.3", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(
                     bitmap = qrBitmap,
                     contentDescription = "QR",
