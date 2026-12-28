@@ -56,6 +56,10 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        var hasAutoLaunched = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -150,6 +154,7 @@ fun MacTvLauncherApp() {
     val prefs = remember { LauncherPrefs(context) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val homeFocusRequester = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
 
     var config by remember { mutableStateOf(prefs.load()) }
     var allApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
@@ -159,6 +164,7 @@ fun MacTvLauncherApp() {
     var currentTime by remember { mutableStateOf("") }
     var currentDate by remember { mutableStateOf("") }
     var serverStatus by remember { mutableStateOf("🟢 Сервер готов") }
+    var isLoadingWallpaper by remember { mutableStateOf(false) }
 
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -190,6 +196,12 @@ fun MacTvLauncherApp() {
             prefs.saveDock(defaultDock)
             config = prefs.load()
         }
+        // Опциональный автозапуск (срабатывает 1 раз при холодном старте, если включён в настройках)
+        if (!MainActivity.hasAutoLaunched && config.autoLaunchPackage.isNotBlank()) {
+            MainActivity.hasAutoLaunched = true
+            delay(1500)
+            launchApp(context, config.autoLaunchPackage)
+        }
     }
 
     LaunchedEffect(config.showSeconds) {
@@ -210,7 +222,6 @@ fun MacTvLauncherApp() {
         }
     }
 
-    // Автообновление погоды (если нет сети при старте — повторяет через 10 сек, иначе раз в 20 минут)
     LaunchedEffect(config.city, config.showWeather) {
         while (config.showWeather) {
             val result = fetchWeatherData(config.city)
@@ -219,9 +230,11 @@ fun MacTvLauncherApp() {
         }
     }
 
-    DisposableEffect(showSettings) {
+    // Веб-сервер работает либо когда открыты настройки, либо всегда (если включён тумблер)
+    val serverShouldRun = showSettings || config.alwaysOnServer
+    DisposableEffect(serverShouldRun) {
         var server: WebConfigServer? = null
-        if (showSettings) {
+        if (serverShouldRun) {
             server = WebConfigServer(
                 context = context,
                 prefs = prefs,
@@ -233,7 +246,11 @@ fun MacTvLauncherApp() {
             )
             try {
                 server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
-                serverStatus = "🟢 Открывай с телефона (один Wi-Fi)"
+                serverStatus = if (config.alwaysOnServer) {
+                    "🟢 Всегда активен (один Wi-Fi)"
+                } else {
+                    "🟢 Открывай с телефона (один Wi-Fi)"
+                }
             } catch (e: Exception) {
                 serverStatus = "🔴 Ошибка порта: ${e.message}"
             }
@@ -294,7 +311,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 2. Верхняя панель (Погода в стиле Яндекс + Часы + ОЗУ | HDMI + Настройки)
+        // 2. Верхняя панель
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -348,7 +365,6 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // Подсказка в режиме перемещения дока
         if (isDockReorderMode && homeInteractive) {
             Box(
                 modifier = Modifier
@@ -487,7 +503,6 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 4. Экран "Все приложения"
         if (showAllApps) {
             AllAppsOverlay(
                 apps = visibleApps,
@@ -519,7 +534,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 5. Красивый выбор источника (HDMI 1, HDMI 2, AV...)
         if (showSources) {
             SourcePickerDialog(
                 sources = tvSources,
@@ -531,7 +545,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 6. Единое меню для иконки В ДОКЕ
         dockActionApp?.let { app ->
             ActionMenuDialog(
                 title = app.name,
@@ -558,7 +571,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 7. Единое меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -593,12 +605,22 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 8. Настройки
         if (showSettings) {
             SettingsOverlay(
                 config = config,
                 prefs = prefs,
                 serverStatus = serverStatus,
+                isLoadingWallpaper = isLoadingWallpaper,
+                onLoadRandomWallpaper = {
+                    if (!isLoadingWallpaper) {
+                        isLoadingWallpaper = true
+                        scope.launch {
+                            downloadRandomWallpaper(prefs)
+                            config = prefs.load()
+                            isLoadingWallpaper = false
+                        }
+                    }
+                },
                 onConfigChanged = { config = prefs.load() },
                 onOpenAndroidSettings = {
                     showSettings = false
@@ -610,15 +632,14 @@ fun MacTvLauncherApp() {
     }
 }
 
-// Красивый виджет погоды в стиле Яндекс Погоды
 @Composable
 fun WeatherCardWidget(weather: WeatherData, alpha: Float) {
     val bgColors = when (weather.code) {
-        0 -> listOf(Color(0xFF1E88E5).copy(alpha = alpha + 0.15f), Color(0xFFF57C00).copy(alpha = alpha))
-        1, 2 -> listOf(Color(0xFF283593).copy(alpha = alpha + 0.15f), Color(0xFF0288D1).copy(alpha = alpha))
-        61, 63, 65, 80, 81, 82, 95, 96, 99 -> listOf(Color(0xFF1A237E).copy(alpha = alpha + 0.15f), Color(0xFF37474F).copy(alpha = alpha))
-        71, 73, 75, 77, 85, 86 -> listOf(Color(0xFF37474F).copy(alpha = alpha + 0.15f), Color(0xFF546E7A).copy(alpha = alpha))
-        else -> listOf(Color(0xFF1A1A28).copy(alpha = alpha + 0.1f), Color(0xFF26263A).copy(alpha = alpha))
+        0 -> listOf(Color(0xFF1E88E5).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFFF57C00).copy(alpha = alpha))
+        1, 2 -> listOf(Color(0xFF283593).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF0288D1).copy(alpha = alpha))
+        61, 63, 65, 80, 81, 82, 95, 96, 99 -> listOf(Color(0xFF1A237E).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF37474F).copy(alpha = alpha))
+        71, 73, 75, 77, 85, 86 -> listOf(Color(0xFF37474F).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF546E7A).copy(alpha = alpha))
+        else -> listOf(Color(0xFF1A1A28).copy(alpha = (alpha + 0.1f).coerceAtMost(0.95f)), Color(0xFF26263A).copy(alpha = alpha))
     }
 
     Row(
@@ -1007,6 +1028,8 @@ fun SettingsOverlay(
     config: LauncherConfig,
     prefs: LauncherPrefs,
     serverStatus: String,
+    isLoadingWallpaper: Boolean,
+    onLoadRandomWallpaper: () -> Unit,
     onConfigChanged: () -> Unit,
     onOpenAndroidSettings: () -> Unit,
     onClose: () -> Unit
@@ -1042,7 +1065,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.3", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.4", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(
                     bitmap = qrBitmap,
                     contentDescription = "QR",
@@ -1096,6 +1119,12 @@ fun SettingsOverlay(
                 }
 
                 SettingsButton(
+                    text = if (isLoadingWallpaper) "⏳ Загружаю обои..." else "🎲 Случайные HD-обои",
+                    fullWidth = true,
+                    onClick = onLoadRandomWallpaper
+                )
+
+                SettingsButton(
                     text = if (config.showDockLabels) "🏷 Подписи в доке: ВКЛ" else "🏷 Подписи в доке: ВЫКЛ",
                     fullWidth = true
                 ) {
@@ -1135,6 +1164,13 @@ fun SettingsOverlay(
 
                 Spacer(Modifier.height(6.dp))
                 Text("🚀 Система и скорость", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+
+                SettingsButton(
+                    text = if (config.alwaysOnServer) "🌐 Веб-сервер всегда: ВКЛ" else "🌐 Веб-сервер всегда: ВЫКЛ",
+                    fullWidth = true
+                ) {
+                    prefs.saveAlwaysOnServer(!config.alwaysOnServer); onConfigChanged()
+                }
 
                 SettingsButton(
                     text = if (config.fastMode) "🚀 Режим «Ракета»: ВКЛ" else "🚀 Режим «Ракета»: ВЫКЛ",
