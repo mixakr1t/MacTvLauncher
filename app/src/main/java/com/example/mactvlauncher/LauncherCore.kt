@@ -31,6 +31,7 @@ data class AppItem(
 
 data class LauncherConfig(
     val dockPackages: List<String>,
+    val allAppsOrder: List<String>,
     val hiddenPackages: List<String>,
     val city: String,
     val fastMode: Boolean,
@@ -53,11 +54,15 @@ class LauncherPrefs(private val context: Context) {
         val dockRaw = prefs.getString("dock", "") ?: ""
         val dockList = if (dockRaw.isBlank()) emptyList() else dockRaw.split(",").filter { it.isNotBlank() }
 
+        val orderRaw = prefs.getString("apps_order", "") ?: ""
+        val orderList = if (orderRaw.isBlank()) emptyList() else orderRaw.split(",").filter { it.isNotBlank() }
+
         val hiddenRaw = prefs.getString("hidden", "") ?: ""
         val hiddenList = if (hiddenRaw.isBlank()) emptyList() else hiddenRaw.split(",").filter { it.isNotBlank() }
 
         return LauncherConfig(
             dockPackages = dockList,
+            allAppsOrder = orderList,
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
             fastMode = prefs.getBoolean("fast_mode", false),
@@ -76,6 +81,10 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveDock(packages: List<String>) {
         prefs.edit().putString("dock", packages.distinct().joinToString(",")).apply()
+    }
+
+    fun saveAllAppsOrder(packages: List<String>) {
+        prefs.edit().putString("apps_order", packages.distinct().joinToString(",")).apply()
     }
 
     fun saveHidden(packages: List<String>) {
