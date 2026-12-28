@@ -72,21 +72,34 @@ private val ThemeGradients = listOf(
     listOf(Color(0xFF2B1055), Color(0xFF753A88), Color(0xFFCC2B5E), Color(0xFF1C1026))
 )
 
-// Надёжная обработка короткого и долгого нажатия OK (и кнопки Menu) с любого ТВ-пульта
+// Обработка пульта: защита от ложного клика при отпускании OK + перехват стрелок в режиме перемещения
 fun Modifier.tvClickable(
     enabled: Boolean = true,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null
+    onLongClick: (() -> Unit)? = null,
+    onMove: ((dx: Int, dy: Int) -> Unit)? = null
 ): Modifier = composed {
     val scope = rememberCoroutineScope()
     var longPressJob by remember { mutableStateOf<Job?>(null) }
     var longPressTriggered by remember { mutableStateOf(false) }
+    var keyDownHere by remember { mutableStateOf(false) }
 
     this
         .focusProperties { canFocus = enabled }
         .onPreviewKeyEvent { event ->
             if (!enabled) return@onPreviewKeyEvent false
             val keyCode = event.nativeKeyEvent.keyCode
+
+            // Если иконка "захвачена" в режиме перемещения — стрелки двигают её
+            if (onMove != null && event.type == KeyEventType.KeyDown) {
+                when (keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> { onMove(-1, 0); return@onPreviewKeyEvent true }
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> { onMove(1, 0); return@onPreviewKeyEvent true }
+                    AndroidKeyEvent.KEYCODE_DPAD_UP -> { onMove(0, -1); return@onPreviewKeyEvent true }
+                    AndroidKeyEvent.KEYCODE_DPAD_DOWN -> { onMove(0, 1); return@onPreviewKeyEvent true }
+                }
+            }
+
             val isOkKey = keyCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
                 keyCode == AndroidKeyEvent.KEYCODE_ENTER ||
                 keyCode == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
@@ -102,12 +115,14 @@ fun Modifier.tvClickable(
             when (event.type) {
                 KeyEventType.KeyDown -> {
                     if (event.nativeKeyEvent.repeatCount == 0) {
+                        keyDownHere = true
                         longPressTriggered = false
                         longPressJob?.cancel()
                         if (onLongClick != null) {
                             longPressJob = scope.launch {
-                                delay(450)
+                                delay(480)
                                 longPressTriggered = true
+                                keyDownHere = false
                                 onLongClick()
                             }
                         }
@@ -117,9 +132,11 @@ fun Modifier.tvClickable(
                 KeyEventType.KeyUp -> {
                     longPressJob?.cancel()
                     longPressJob = null
-                    if (!longPressTriggered) {
+                    // Срабатывает ТОЛЬКО если нажатие началось именно на этой кнопке
+                    if (keyDownHere && !longPressTriggered) {
                         onClick()
                     }
+                    keyDownHere = false
                     longPressTriggered = false
                     true
                 }
@@ -149,11 +166,17 @@ fun MacTvLauncherApp() {
     var dockActionApp by remember { mutableStateOf<AppItem?>(null) }
     var drawerActionApp by remember { mutableStateOf<AppItem?>(null) }
 
+    // Режим перемещения для Дока и для Всех приложений
+    var isDockReorderMode by remember { mutableStateOf(false) }
+    var grabbedDockPkg by remember { mutableStateOf<String?>(null) }
+
+    var isDrawerReorderMode by remember { mutableStateOf(false) }
+    var grabbedDrawerPkg by remember { mutableStateOf<String?>(null) }
+
     val homeInteractive = !showAllApps && !showSettings && dockActionApp == null && drawerActionApp == null
 
-    // Возвращаем фокус в док, когда все окна закрыты
     LaunchedEffect(homeInteractive) {
-        if (homeInteractive) {
+        if (homeInteractive && !isDockReorderMode) {
             delay(80)
             runCatching { homeFocusRequester.requestFocus() }
         }
@@ -218,6 +241,10 @@ fun MacTvLauncherApp() {
         when {
             dockActionApp != null -> dockActionApp = null
             drawerActionApp != null -> drawerActionApp = null
+            grabbedDockPkg != null -> grabbedDockPkg = null
+            isDockReorderMode -> isDockReorderMode = false
+            grabbedDrawerPkg != null -> grabbedDrawerPkg = null
+            isDrawerReorderMode -> isDrawerReorderMode = false
             showSettings -> showSettings = false
             showAllApps -> showAllApps = false
         }
@@ -228,8 +255,15 @@ fun MacTvLauncherApp() {
         if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
     }
 
-    val visibleApps = remember(allApps, config.hiddenPackages) {
-        allApps.filter { !config.hiddenPackages.contains(it.packageName) }
+    // Сортировка всех приложений с учётом пользовательского порядка
+    val visibleApps = remember(allApps, config.hiddenPackages, config.allAppsOrder) {
+        val filtered = allApps.filter { !config.hiddenPackages.contains(it.packageName) }
+        if (config.allAppsOrder.isEmpty()) {
+            filtered
+        } else {
+            val orderMap = config.allAppsOrder.withIndex().associate { it.value to it.index }
+            filtered.sortedWith(compareBy({ orderMap[it.packageName] ?: Int.MAX_VALUE }, { it.name.lowercase() }))
+        }
     }
 
     val dockApps = remember(allApps, config.dockPackages, config.maxDockApps) {
@@ -288,7 +322,7 @@ fun MacTvLauncherApp() {
             DockIconButton(
                 boxSizeDp = 54,
                 fastMode = config.fastMode,
-                enabled = homeInteractive,
+                enabled = homeInteractive && !isDockReorderMode,
                 onClick = { showSettings = true }
             ) {
                 Icon(
@@ -297,6 +331,25 @@ fun MacTvLauncherApp() {
                     tint = Color.White,
                     modifier = Modifier.size(26.dp)
                 )
+            }
+        }
+
+        // Подсказка в режиме перемещения дока
+        if (isDockReorderMode && homeInteractive) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 130.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xDD0A84FF))
+                    .padding(horizontal = 22.dp, vertical = 10.dp)
+            ) {
+                val hint = if (grabbedDockPkg != null) {
+                    "◀ ▶ Двигай иконку стрелками • OK — поставить • Назад — выход"
+                } else {
+                    "Режим перемещения: выбери любую иконку и нажми OK • Назад — выход"
+                }
+                Text(hint, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -311,7 +364,11 @@ fun MacTvLauncherApp() {
                 modifier = Modifier
                     .clip(RoundedCornerShape(28.dp))
                     .background(Color(0xFF14141C).copy(alpha = config.dockAlpha))
-                    .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(28.dp))
+                    .border(
+                        width = if (isDockReorderMode) 2.dp else 1.dp,
+                        color = if (isDockReorderMode) Color(0xFF0A84FF) else Color(0x40FFFFFF),
+                        shape = RoundedCornerShape(28.dp)
+                    )
                     .padding(horizontal = 18.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -320,7 +377,7 @@ fun MacTvLauncherApp() {
                     DockIconButton(
                         boxSizeDp = boxSize,
                         fastMode = config.fastMode,
-                        enabled = homeInteractive,
+                        enabled = homeInteractive && !isDockReorderMode,
                         modifier = Modifier.focusRequester(homeFocusRequester),
                         onClick = { showAllApps = true }
                     ) {
@@ -337,33 +394,80 @@ fun MacTvLauncherApp() {
                     }
                 }
 
-                dockApps.forEach { app ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        DockIconButton(
-                            boxSizeDp = boxSize,
-                            fastMode = config.fastMode,
-                            enabled = homeInteractive,
-                            onClick = { launchApp(context, app.packageName) },
-                            onLongClick = { dockActionApp = app }
-                        ) {
-                            Image(
-                                bitmap = app.icon.asImageBitmap(),
-                                contentDescription = app.name,
-                                modifier = Modifier
-                                    .size(config.iconSizeDp.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                            )
+                dockApps.forEachIndexed { idx, app ->
+                    key(app.packageName) {
+                        val isGrabbed = isDockReorderMode && grabbedDockPkg == app.packageName
+                        val grabFocus = remember { FocusRequester() }
+
+                        LaunchedEffect(isGrabbed, idx) {
+                            if (isGrabbed) {
+                                delay(30)
+                                runCatching { grabFocus.requestFocus() }
+                            }
                         }
-                        if (config.showDockLabels) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = app.name,
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.width(boxSize.dp)
-                            )
+
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            DockIconButton(
+                                boxSizeDp = boxSize,
+                                fastMode = config.fastMode,
+                                enabled = homeInteractive,
+                                isGrabbed = isGrabbed,
+                                modifier = if (isGrabbed) Modifier.focusRequester(grabFocus) else Modifier,
+                                onClick = {
+                                    if (isDockReorderMode) {
+                                        grabbedDockPkg = if (isGrabbed) null else app.packageName
+                                    } else {
+                                        launchApp(context, app.packageName)
+                                    }
+                                },
+                                onLongClick = if (isDockReorderMode) null else ({ dockActionApp = app }),
+                                onMove = if (isGrabbed) { dx, _ ->
+                                    if (dx != 0) {
+                                        val list = dockApps.map { it.packageName }.toMutableList()
+                                        val target = idx + dx
+                                        if (target in 0..list.lastIndex) {
+                                            Collections.swap(list, idx, target)
+                                            // Сохраняем также скрытые за лимитом maxDockApps элементы, если были
+                                            val rest = config.dockPackages.filter { !list.contains(it) }
+                                            prefs.saveDock(list + rest)
+                                            config = prefs.load()
+                                        }
+                                    }
+                                } else null
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Image(
+                                        bitmap = app.icon.asImageBitmap(),
+                                        contentDescription = app.name,
+                                        modifier = Modifier
+                                            .size(config.iconSizeDp.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                    )
+                                    if (isGrabbed) {
+                                        Text(
+                                            text = "◀ ▶",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(Color(0xCC0A84FF))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (config.showDockLabels) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = app.name,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.width(boxSize.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -377,56 +481,59 @@ fun MacTvLauncherApp() {
                 dockPackages = config.dockPackages,
                 fastMode = config.fastMode,
                 enabled = drawerActionApp == null,
-                onAppClick = {
-                    showAllApps = false
-                    launchApp(context, it.packageName)
+                isReorderMode = isDrawerReorderMode,
+                grabbedPkg = grabbedDrawerPkg,
+                onAppClick = { app ->
+                    if (isDrawerReorderMode) {
+                        grabbedDrawerPkg = if (grabbedDrawerPkg == app.packageName) null else app.packageName
+                    } else {
+                        showAllApps = false
+                        launchApp(context, app.packageName)
+                    }
                 },
-                onAppLongClick = { drawerActionApp = it }
+                onAppLongClick = { app ->
+                    if (!isDrawerReorderMode) drawerActionApp = app
+                },
+                onMoveApp = { idx, dx, dy ->
+                    val list = visibleApps.map { it.packageName }.toMutableList()
+                    val target = idx + dx + (dy * 6)
+                    if (target in 0..list.lastIndex) {
+                        Collections.swap(list, idx, target)
+                        prefs.saveAllAppsOrder(list)
+                        config = prefs.load()
+                    }
+                }
             )
         }
 
-        // 5. Меню для иконки В ДОКЕ (зажатие OK или Menu)
+        // 5. Единое меню для иконки В ДОКЕ
         dockActionApp?.let { app ->
-            val currentIdx = config.dockPackages.indexOf(app.packageName)
             ActionMenuDialog(
                 title = app.name,
                 subtitle = "Управление в доке",
-                actions = buildList {
-                    if (currentIdx > 0) {
-                        add("⬅️ Сдвинуть влево" to {
-                            val list = config.dockPackages.toMutableList()
-                            Collections.swap(list, currentIdx, currentIdx - 1)
-                            prefs.saveDock(list)
-                            config = prefs.load()
-                            dockActionApp = null
-                        })
-                    }
-                    if (currentIdx in 0 until config.dockPackages.lastIndex) {
-                        add("➡️ Сдвинуть вправо" to {
-                            val list = config.dockPackages.toMutableList()
-                            Collections.swap(list, currentIdx, currentIdx + 1)
-                            prefs.saveDock(list)
-                            config = prefs.load()
-                            dockActionApp = null
-                        })
-                    }
-                    add("🗑 Убрать из дока" to {
+                actions = listOf(
+                    "➖ Убрать из дока" to {
                         val list = config.dockPackages.toMutableList()
                         list.remove(app.packageName)
                         prefs.saveDock(list)
                         config = prefs.load()
                         dockActionApp = null
-                    })
-                    add("ℹ️ О приложении" to {
+                    },
+                    "🔀 Изменить расположение" to {
+                        dockActionApp = null
+                        isDockReorderMode = true
+                        grabbedDockPkg = app.packageName
+                    },
+                    "ℹ️ О приложении" to {
                         dockActionApp = null
                         openAppInfo(context, app.packageName)
-                    })
-                    add("Отмена" to { dockActionApp = null })
-                }
+                    },
+                    "Отмена" to { dockActionApp = null }
+                )
             )
         }
 
-        // 6. Меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ" (зажатие OK или Menu)
+        // 6. Единое меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -440,16 +547,21 @@ fun MacTvLauncherApp() {
                         config = prefs.load()
                         drawerActionApp = null
                     },
+                    "🔀 Изменить расположение" to {
+                        drawerActionApp = null
+                        isDrawerReorderMode = true
+                        grabbedDrawerPkg = app.packageName
+                    },
+                    "ℹ️ О приложении" to {
+                        drawerActionApp = null
+                        openAppInfo(context, app.packageName)
+                    },
                     "🙈 Скрыть из списка" to {
                         val hidden = config.hiddenPackages.toMutableList()
                         hidden.add(app.packageName)
                         prefs.saveHidden(hidden)
                         config = prefs.load()
                         drawerActionApp = null
-                    },
-                    "ℹ️ О приложении" to {
-                        drawerActionApp = null
-                        openAppInfo(context, app.packageName)
                     },
                     "Отмена" to { drawerActionApp = null }
                 )
@@ -492,16 +604,21 @@ fun DockIconButton(
     boxSizeDp: Int,
     fastMode: Boolean,
     enabled: Boolean = true,
+    isGrabbed: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    onMove: ((dx: Int, dy: Int) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale = if (fastMode) {
-        if (focused && enabled) 1.1f else 1f
+        if (isGrabbed) 1.15f else if (focused && enabled) 1.1f else 1f
     } else {
-        animateFloatAsState(if (focused && enabled) 1.16f else 1f, label = "dockScale").value
+        animateFloatAsState(
+            targetValue = if (isGrabbed) 1.2f else if (focused && enabled) 1.16f else 1f,
+            label = "dockScale"
+        ).value
     }
 
     Box(
@@ -509,14 +626,20 @@ fun DockIconButton(
             .scale(scale)
             .size(boxSizeDp.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (focused && enabled) Color(0x55FFFFFF) else Color(0x22FFFFFF))
+            .background(
+                when {
+                    isGrabbed -> Color(0x770A84FF)
+                    focused && enabled -> Color(0x55FFFFFF)
+                    else -> Color(0x22FFFFFF)
+                }
+            )
             .border(
-                width = if (focused && enabled) 2.5.dp else 0.dp,
-                color = if (focused && enabled) Color.White else Color.Transparent,
+                width = if (isGrabbed) 3.dp else if (focused && enabled) 2.5.dp else 0.dp,
+                color = if (isGrabbed) Color(0xFF0A84FF) else if (focused && enabled) Color.White else Color.Transparent,
                 shape = RoundedCornerShape(16.dp)
             )
             .onFocusChanged { focused = it.isFocused }
-            .tvClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick),
+            .tvClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick, onMove = onMove),
         contentAlignment = Alignment.Center
     ) {
         content()
@@ -529,13 +652,16 @@ fun AllAppsOverlay(
     dockPackages: List<String>,
     fastMode: Boolean,
     enabled: Boolean,
+    isReorderMode: Boolean,
+    grabbedPkg: String?,
     onAppClick: (AppItem) -> Unit,
-    onAppLongClick: (AppItem) -> Unit
+    onAppLongClick: (AppItem) -> Unit,
+    onMoveApp: (index: Int, dx: Int, dy: Int) -> Unit
 ) {
     val firstItemFocus = remember { FocusRequester() }
 
-    LaunchedEffect(enabled, apps.isNotEmpty()) {
-        if (enabled && apps.isNotEmpty()) {
+    LaunchedEffect(enabled, apps.isNotEmpty(), isReorderMode) {
+        if (enabled && apps.isNotEmpty() && grabbedPkg == null) {
             delay(80)
             runCatching { firstItemFocus.requestFocus() }
         }
@@ -553,8 +679,18 @@ fun AllAppsOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Все приложения", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("Зажми OK (или Menu) → добавить в док", color = Color(0xFF8AB4F8), fontSize = 15.sp)
+                Text(
+                    text = if (isReorderMode) "🔀 Изменение расположения" else "Все приложения",
+                    color = if (isReorderMode) Color(0xFF64B5F6) else Color.White,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                val hint = when {
+                    isReorderMode && grabbedPkg != null -> "Стрелки — двигать • OK — поставить • Назад — выход"
+                    isReorderMode -> "Выбери любое приложение → OK чтобы захватить • Назад — выход"
+                    else -> "Зажми OK (или Menu) на иконке → меню действий"
+                }
+                Text(hint, color = Color(0xFF8AB4F8), fontSize = 15.sp)
             }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(6),
@@ -564,35 +700,79 @@ fun AllAppsOverlay(
                 itemsIndexed(apps, key = { _, app -> app.packageName }) { index, app ->
                     var focused by remember { mutableStateOf(false) }
                     val inDock = dockPackages.contains(app.packageName)
-                    val scale = if (fastMode) 1f else animateFloatAsState(if (focused && enabled) 1.08f else 1f, label = "appScale").value
+                    val isGrabbed = isReorderMode && grabbedPkg == app.packageName
+                    val grabFocus = remember { FocusRequester() }
+
+                    LaunchedEffect(isGrabbed, index) {
+                        if (isGrabbed) {
+                            delay(30)
+                            runCatching { grabFocus.requestFocus() }
+                        }
+                    }
+
+                    val scale = if (fastMode) {
+                        if (isGrabbed) 1.08f else 1f
+                    } else {
+                        animateFloatAsState(
+                            targetValue = if (isGrabbed) 1.12f else if (focused && enabled) 1.08f else 1f,
+                            label = "appScale"
+                        ).value
+                    }
 
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .then(if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier)
+                            .then(
+                                when {
+                                    isGrabbed -> Modifier.focusRequester(grabFocus)
+                                    index == 0 -> Modifier.focusRequester(firstItemFocus)
+                                    else -> Modifier
+                                }
+                            )
                             .scale(scale)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (focused && enabled) Color(0x33FFFFFF) else Color.Transparent)
+                            .background(
+                                when {
+                                    isGrabbed -> Color(0x550A84FF)
+                                    focused && enabled -> Color(0x33FFFFFF)
+                                    else -> Color.Transparent
+                                }
+                            )
                             .border(
-                                if (focused && enabled) 2.dp else 0.dp,
-                                if (focused && enabled) Color.White else Color.Transparent,
-                                RoundedCornerShape(16.dp)
+                                width = if (isGrabbed) 3.dp else if (focused && enabled) 2.dp else 0.dp,
+                                color = if (isGrabbed) Color(0xFF0A84FF) else if (focused && enabled) Color.White else Color.Transparent,
+                                shape = RoundedCornerShape(16.dp)
                             )
                             .onFocusChanged { focused = it.isFocused }
                             .tvClickable(
                                 enabled = enabled,
                                 onClick = { onAppClick(app) },
-                                onLongClick = { onAppLongClick(app) }
+                                onLongClick = if (isReorderMode) null else ({ onAppLongClick(app) }),
+                                onMove = if (isGrabbed) { dx, dy -> onMoveApp(index, dx, dy) } else null
                             )
                             .padding(10.dp)
                     ) {
-                        Image(
-                            bitmap = app.icon.asImageBitmap(),
-                            contentDescription = app.name,
-                            modifier = Modifier
-                                .size(62.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Image(
+                                bitmap = app.icon.asImageBitmap(),
+                                contentDescription = app.name,
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                            )
+                            if (isGrabbed) {
+                                Text(
+                                    text = "✥",
+                                    color = Color.White,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xCC0A84FF))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(6.dp))
                         Text(
                             text = if (inDock) "★ ${app.name}" else app.name,
@@ -690,7 +870,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(
                     bitmap = qrBitmap,
                     contentDescription = "QR",
