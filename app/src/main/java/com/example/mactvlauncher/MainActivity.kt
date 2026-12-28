@@ -11,9 +11,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
@@ -61,11 +63,12 @@ fun MacTvLauncherApp() {
 
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showDockEditor by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         allApps = loadInstalledApps(context)
         if (config.dockPackages.isEmpty() && allApps.isNotEmpty()) {
-            val defaultDock = allApps.take(5).map { it.packageName }
+            val defaultDock = allApps.take(config.maxDockApps).map { it.packageName }
             prefs.saveDock(defaultDock)
             config = prefs.load()
         }
@@ -104,6 +107,7 @@ fun MacTvLauncherApp() {
 
     BackHandler {
         when {
+            showDockEditor -> showDockEditor = false
             showSettings -> showSettings = false
             showAllApps -> showAllApps = false
         }
@@ -114,8 +118,10 @@ fun MacTvLauncherApp() {
         if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
     }
 
-    val dockApps = remember(allApps, config.dockPackages) {
-        config.dockPackages.mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
+    val dockApps = remember(allApps, config.dockPackages, config.maxDockApps) {
+        config.dockPackages
+            .mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
+            .take(config.maxDockApps)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -143,6 +149,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // Верхняя панель
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -165,6 +172,7 @@ fun MacTvLauncherApp() {
             }
 
             DockIconButton(
+                boxSizeDp = 56,
                 fastMode = config.fastMode,
                 onClick = { showSettings = true }
             ) {
@@ -177,21 +185,24 @@ fun MacTvLauncherApp() {
             }
         }
 
+        // Нижний macOS Док с настраиваемым размером и количеством иконок
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 28.dp)
         ) {
+            val boxSize = config.iconSizeDp + 10
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(28.dp))
                     .background(Color(0x80181822))
                     .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(28.dp))
                     .padding(horizontal = 18.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DockIconButton(
+                    boxSizeDp = boxSize,
                     fastMode = config.fastMode,
                     onClick = { showAllApps = true }
                 ) {
@@ -199,12 +210,13 @@ fun MacTvLauncherApp() {
                         imageVector = Icons.Default.Apps,
                         contentDescription = "Все приложения",
                         tint = Color.White,
-                        modifier = Modifier.size(38.dp)
+                        modifier = Modifier.size((config.iconSizeDp * 0.68f).dp)
                     )
                 }
 
                 dockApps.forEach { app ->
                     DockIconButton(
+                        boxSizeDp = boxSize,
                         fastMode = config.fastMode,
                         onClick = { launchApp(context, app.packageName) }
                     ) {
@@ -212,7 +224,7 @@ fun MacTvLauncherApp() {
                             bitmap = app.icon.asImageBitmap(),
                             contentDescription = app.name,
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(config.iconSizeDp.dp)
                                 .clip(RoundedCornerShape(14.dp))
                         )
                     }
@@ -231,14 +243,35 @@ fun MacTvLauncherApp() {
             )
         }
 
-        if (showSettings) {
+        if (showSettings && !showDockEditor) {
             SettingsOverlay(
                 config = config,
                 onToggleFastMode = {
                     prefs.saveFastMode(!config.fastMode)
                     config = prefs.load()
                 },
+                onChangeIconSize = { delta ->
+                    prefs.saveIconSize(config.iconSizeDp + delta)
+                    config = prefs.load()
+                },
+                onChangeMaxDock = { delta ->
+                    prefs.saveMaxDockApps(config.maxDockApps + delta)
+                    config = prefs.load()
+                },
+                onOpenDockEditor = { showDockEditor = true },
                 onClose = { showSettings = false }
+            )
+        }
+
+        if (showDockEditor) {
+            DockEditorOverlay(
+                dockPackages = config.dockPackages,
+                allApps = allApps,
+                onUpdateDock = { newList ->
+                    prefs.saveDock(newList)
+                    config = prefs.load()
+                },
+                onClose = { showDockEditor = false }
             )
         }
     }
@@ -260,6 +293,7 @@ fun GlassWidget(content: @Composable () -> Unit) {
 
 @Composable
 fun DockIconButton(
+    boxSizeDp: Int,
     fastMode: Boolean,
     onClick: () -> Unit,
     content: @Composable () -> Unit
@@ -274,7 +308,7 @@ fun DockIconButton(
     Box(
         modifier = Modifier
             .scale(scale)
-            .size(66.dp)
+            .size(boxSizeDp.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) Color(0x55FFFFFF) else Color(0x22FFFFFF))
             .border(
@@ -356,6 +390,9 @@ fun AllAppsOverlay(apps: List<AppItem>, fastMode: Boolean, onAppClick: (AppItem)
 fun SettingsOverlay(
     config: LauncherConfig,
     onToggleFastMode: () -> Unit,
+    onChangeIconSize: (Int) -> Unit,
+    onChangeMaxDock: (Int) -> Unit,
+    onOpenDockEditor: () -> Unit,
     onClose: () -> Unit
 ) {
     val url = remember { "http://${getLocalIpAddress()}:8080" }
@@ -389,17 +426,110 @@ fun SettingsOverlay(
                 Text("Сканируй с телефона (один Wi-Fi)", color = Color.Gray, fontSize = 13.sp)
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Настройки лаунчера", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+
+                // Размер иконок
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Размер иконок: ${config.iconSizeDp}", color = Color.White, fontSize = 16.sp, modifier = Modifier.width(170.dp))
+                    SettingsButton(" − ") { onChangeIconSize(-4) }
+                    SettingsButton(" + ") { onChangeIconSize(4) }
+                }
+
+                // Количество иконок в доке
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Иконок в доке: ${config.maxDockApps}", color = Color.White, fontSize = 16.sp, modifier = Modifier.width(170.dp))
+                    SettingsButton(" − ") { onChangeMaxDock(-1) }
+                    SettingsButton(" + ") { onChangeMaxDock(1) }
+                }
+
+                SettingsButton("✏️ Порядок иконок в доке", onOpenDockEditor)
 
                 SettingsButton(
                     text = if (config.fastMode) "🚀 Режим «Ракета»: ВКЛ" else "🚀 Режим «Ракета»: ВЫКЛ",
                     onClick = onToggleFastMode
                 )
-                SettingsButton(
-                    text = "Закрыть (выключить веб-сервер)",
-                    onClick = onClose
-                )
+
+                SettingsButton("Закрыть", onClose)
+            }
+        }
+    }
+}
+
+@Composable
+fun DockEditorOverlay(
+    dockPackages: List<String>,
+    allApps: List<AppItem>,
+    onUpdateDock: (List<String>) -> Unit,
+    onClose: () -> Unit
+) {
+    val dockItems = dockPackages.mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xEB101016))
+            .padding(40.dp)
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Порядок иконок в доке", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                SettingsButton("Готово", onClose)
+            }
+
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(dockItems) { index, app ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF1E1E28))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Image(
+                                bitmap = app.icon.asImageBitmap(),
+                                contentDescription = app.name,
+                                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp))
+                            )
+                            Text(app.name, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (index > 0) {
+                                SettingsButton("⬅️") {
+                                    val mutable = dockPackages.toMutableList()
+                                    Collections.swap(mutable, index, index - 1)
+                                    onUpdateDock(mutable)
+                                }
+                            }
+                            if (index < dockItems.lastIndex) {
+                                SettingsButton("➡️") {
+                                    val mutable = dockPackages.toMutableList()
+                                    Collections.swap(mutable, index, index + 1)
+                                    onUpdateDock(mutable)
+                                }
+                            }
+                            SettingsButton("✕") {
+                                val mutable = dockPackages.toMutableList()
+                                mutable.removeAt(index)
+                                onUpdateDock(mutable)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -414,7 +544,7 @@ fun SettingsButton(text: String, onClick: () -> Unit) {
             .background(if (focused) Color(0xFF0A84FF) else Color(0xFF2C2C3A))
             .onFocusChanged { focused = it.isFocused }
             .clickable { onClick() }
-            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(horizontal = 18.dp, vertical = 12.dp)
     ) {
         Text(text, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
     }
