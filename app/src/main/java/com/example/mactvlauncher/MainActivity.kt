@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +67,11 @@ class MainActivity : ComponentActivity() {
             MacTvLauncherApp()
         }
     }
+}
+
+private sealed class DockEntry(val key: String, val label: String) {
+    class App(val app: AppItem) : DockEntry(app.packageName, app.name)
+    class Folder(val folder: DockFolder, val apps: List<AppItem>) : DockEntry("$FOLDER_PREFIX${folder.id}", folder.name)
 }
 
 private val ThemeNames = listOf("macOS Sonoma", "Ночной неон", "Глубокий космос", "Графит", "Закат")
@@ -169,17 +175,20 @@ fun MacTvLauncherApp() {
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(false) }
-    var dockActionApp by remember { mutableStateOf<AppItem?>(null) }
+    var openedFolderId by remember { mutableStateOf<String?>(null) }
+
+    var dockActionEntry by remember { mutableStateOf<DockEntry?>(null) }
     var drawerActionApp by remember { mutableStateOf<AppItem?>(null) }
+    var folderPickerApp by remember { mutableStateOf<AppItem?>(null) }
 
     var isDockReorderMode by remember { mutableStateOf(false) }
-    var grabbedDockPkg by remember { mutableStateOf<String?>(null) }
+    var grabbedDockKey by remember { mutableStateOf<String?>(null) }
 
     var isDrawerReorderMode by remember { mutableStateOf(false) }
     var grabbedDrawerPkg by remember { mutableStateOf<String?>(null) }
 
     val homeInteractive = !showAllApps && !showSettings && !showSources &&
-        dockActionApp == null && drawerActionApp == null
+        openedFolderId == null && dockActionEntry == null && drawerActionApp == null && folderPickerApp == null
 
     LaunchedEffect(homeInteractive) {
         if (homeInteractive && !isDockReorderMode) {
@@ -196,7 +205,6 @@ fun MacTvLauncherApp() {
             prefs.saveDock(defaultDock)
             config = prefs.load()
         }
-        // Опциональный автозапуск (срабатывает 1 раз при холодном старте, если включён в настройках)
         if (!MainActivity.hasAutoLaunched && config.autoLaunchPackage.isNotBlank()) {
             MainActivity.hasAutoLaunched = true
             delay(1500)
@@ -230,7 +238,6 @@ fun MacTvLauncherApp() {
         }
     }
 
-    // Веб-сервер работает либо когда открыты настройки, либо всегда (если включён тумблер)
     val serverShouldRun = showSettings || config.alwaysOnServer
     DisposableEffect(serverShouldRun) {
         var server: WebConfigServer? = null
@@ -241,6 +248,9 @@ fun MacTvLauncherApp() {
                 allAppsProvider = { allApps },
                 onConfigUpdated = {
                     mainHandler.post { config = prefs.load() }
+                },
+                onInstallApk = { apkFile ->
+                    mainHandler.post { installApkFile(context, apkFile) }
                 },
                 port = 8765
             )
@@ -260,10 +270,12 @@ fun MacTvLauncherApp() {
 
     BackHandler {
         when {
-            dockActionApp != null -> dockActionApp = null
+            folderPickerApp != null -> folderPickerApp = null
+            dockActionEntry != null -> dockActionEntry = null
             drawerActionApp != null -> drawerActionApp = null
+            openedFolderId != null -> openedFolderId = null
             showSources -> showSources = false
-            grabbedDockPkg != null -> grabbedDockPkg = null
+            grabbedDockKey != null -> grabbedDockKey = null
             isDockReorderMode -> isDockReorderMode = false
             grabbedDrawerPkg != null -> grabbedDrawerPkg = null
             isDrawerReorderMode -> isDrawerReorderMode = false
@@ -287,10 +299,23 @@ fun MacTvLauncherApp() {
         }
     }
 
-    val dockApps = remember(allApps, config.dockPackages, config.maxDockApps) {
-        config.dockPackages
-            .mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
-            .take(config.maxDockApps)
+    val dockEntries = remember(allApps, config.dockPackages, config.folders, config.maxDockApps) {
+        config.dockPackages.mapNotNull { key ->
+            if (key.startsWith(FOLDER_PREFIX)) {
+                val id = key.removePrefix(FOLDER_PREFIX)
+                val folder = config.folders.find { it.id == id }
+                folder?.let { f ->
+                    val fApps = f.packages.mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
+                    DockEntry.Folder(f, fApps)
+                }
+            } else {
+                allApps.find { it.packageName == key }?.let { DockEntry.App(it) }
+            }
+        }.take(config.maxDockApps)
+    }
+
+    val openedFolder = remember(openedFolderId, config.folders) {
+        config.folders.find { it.id == openedFolderId }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -374,7 +399,7 @@ fun MacTvLauncherApp() {
                     .background(Color(0xDD0A84FF))
                     .padding(horizontal = 22.dp, vertical = 10.dp)
             ) {
-                val hint = if (grabbedDockPkg != null) {
+                val hint = if (grabbedDockKey != null) {
                     "◀ ▶ Двигай иконку стрелками • OK — поставить • Назад — выход"
                 } else {
                     "Режим перемещения: выбери любую иконку и нажми OK • Назад — выход"
@@ -383,7 +408,7 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 3. Нижний macOS Док
+        // 3. Нижний macOS Док (поддерживает и приложения, и папки 2x2)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -424,9 +449,9 @@ fun MacTvLauncherApp() {
                     }
                 }
 
-                dockApps.forEachIndexed { idx, app ->
-                    key(app.packageName) {
-                        val isGrabbed = isDockReorderMode && grabbedDockPkg == app.packageName
+                dockEntries.forEachIndexed { idx, entry ->
+                    key(entry.key) {
+                        val isGrabbed = isDockReorderMode && grabbedDockKey == entry.key
                         val grabFocus = remember { FocusRequester() }
 
                         LaunchedEffect(isGrabbed, idx) {
@@ -445,15 +470,18 @@ fun MacTvLauncherApp() {
                                 modifier = if (isGrabbed) Modifier.focusRequester(grabFocus) else Modifier,
                                 onClick = {
                                     if (isDockReorderMode) {
-                                        grabbedDockPkg = if (isGrabbed) null else app.packageName
+                                        grabbedDockKey = if (isGrabbed) null else entry.key
                                     } else {
-                                        launchApp(context, app.packageName)
+                                        when (entry) {
+                                            is DockEntry.App -> launchApp(context, entry.app.packageName)
+                                            is DockEntry.Folder -> openedFolderId = entry.folder.id
+                                        }
                                     }
                                 },
-                                onLongClick = if (isDockReorderMode) null else ({ dockActionApp = app }),
+                                onLongClick = if (isDockReorderMode) null else ({ dockActionEntry = entry }),
                                 onMove = if (isGrabbed) { dx, _ ->
                                     if (dx != 0) {
-                                        val list = dockApps.map { it.packageName }.toMutableList()
+                                        val list = dockEntries.map { it.key }.toMutableList()
                                         val target = idx + dx
                                         if (target in 0..list.lastIndex) {
                                             Collections.swap(list, idx, target)
@@ -465,13 +493,20 @@ fun MacTvLauncherApp() {
                                 } else null
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Image(
-                                        bitmap = app.icon.asImageBitmap(),
-                                        contentDescription = app.name,
-                                        modifier = Modifier
-                                            .size(config.iconSizeDp.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                    )
+                                    when (entry) {
+                                        is DockEntry.App -> {
+                                            Image(
+                                                bitmap = entry.app.icon.asImageBitmap(),
+                                                contentDescription = entry.app.name,
+                                                modifier = Modifier
+                                                    .size(config.iconSizeDp.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                            )
+                                        }
+                                        is DockEntry.Folder -> {
+                                            FolderMiniIcon(apps = entry.apps, sizeDp = config.iconSizeDp)
+                                        }
+                                    }
                                     if (isGrabbed) {
                                         Text(
                                             text = "◀ ▶",
@@ -489,7 +524,7 @@ fun MacTvLauncherApp() {
                             if (config.showDockLabels) {
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = app.name,
+                                    text = entry.label,
                                     color = Color.White,
                                     fontSize = 11.sp,
                                     maxLines = 1,
@@ -503,12 +538,35 @@ fun MacTvLauncherApp() {
             }
         }
 
+        // 4. Открытая папка из дока
+        openedFolder?.let { folder ->
+            val folderApps = folder.packages.mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
+            FolderOverlay(
+                folder = folder,
+                apps = folderApps,
+                fastMode = config.fastMode,
+                onLaunchApp = { app ->
+                    openedFolderId = null
+                    launchApp(context, app.packageName)
+                },
+                onRemoveApp = { app ->
+                    val updated = config.folders.map { f ->
+                        if (f.id == folder.id) f.copy(packages = f.packages.filterNot { it == app.packageName }) else f
+                    }
+                    prefs.saveFolders(updated)
+                    config = prefs.load()
+                },
+                onClose = { openedFolderId = null }
+            )
+        }
+
+        // 5. Все приложения (с авто-прокруткой при переносе!)
         if (showAllApps) {
             AllAppsOverlay(
                 apps = visibleApps,
                 dockPackages = config.dockPackages,
                 fastMode = config.fastMode,
-                enabled = drawerActionApp == null,
+                enabled = drawerActionApp == null && folderPickerApp == null,
                 isReorderMode = isDrawerReorderMode,
                 grabbedPkg = grabbedDrawerPkg,
                 onAppClick = { app ->
@@ -534,6 +592,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 6. Выбор HDMI
         if (showSources) {
             SourcePickerDialog(
                 sources = tvSources,
@@ -545,32 +604,44 @@ fun MacTvLauncherApp() {
             )
         }
 
-        dockActionApp?.let { app ->
-            ActionMenuDialog(
-                title = app.name,
-                subtitle = "Управление в доке",
-                actions = listOf(
-                    "➖ Убрать из дока" to {
-                        val list = config.dockPackages.toMutableList()
-                        list.remove(app.packageName)
-                        prefs.saveDock(list)
+        // 7. Меню для иконки или папки В ДОКЕ
+        dockActionEntry?.let { entry ->
+            val actions = buildList {
+                add("➖ Убрать из дока" to {
+                    val list = config.dockPackages.toMutableList()
+                    list.remove(entry.key)
+                    prefs.saveDock(list)
+                    config = prefs.load()
+                    dockActionEntry = null
+                })
+                add("🔀 Изменить расположение" to {
+                    dockActionEntry = null
+                    isDockReorderMode = true
+                    grabbedDockKey = entry.key
+                })
+                if (entry is DockEntry.App) {
+                    add("ℹ️ О приложении" to {
+                        dockActionEntry = null
+                        openAppInfo(context, entry.app.packageName)
+                    })
+                } else if (entry is DockEntry.Folder) {
+                    add("🗑 Удалить папку целиком" to {
+                        prefs.saveFolders(config.folders.filterNot { it.id == entry.folder.id })
+                        prefs.saveDock(config.dockPackages.filterNot { it == entry.key })
                         config = prefs.load()
-                        dockActionApp = null
-                    },
-                    "🔀 Изменить расположение" to {
-                        dockActionApp = null
-                        isDockReorderMode = true
-                        grabbedDockPkg = app.packageName
-                    },
-                    "ℹ️ О приложении" to {
-                        dockActionApp = null
-                        openAppInfo(context, app.packageName)
-                    },
-                    "Отмена" to { dockActionApp = null }
-                )
+                        dockActionEntry = null
+                    })
+                }
+                add("Отмена" to { dockActionEntry = null })
+            }
+            ActionMenuDialog(
+                title = entry.label,
+                subtitle = if (entry is DockEntry.Folder) "Управление папкой" else "Управление в доке",
+                actions = actions
             )
         }
 
+        // 8. Меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -583,6 +654,10 @@ fun MacTvLauncherApp() {
                         prefs.saveDock(list)
                         config = prefs.load()
                         drawerActionApp = null
+                    },
+                    "📁 В папку..." to {
+                        drawerActionApp = null
+                        folderPickerApp = app
                     },
                     "🔀 Изменить расположение" to {
                         drawerActionApp = null
@@ -605,6 +680,45 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 9. Диалог добавления приложения в папку с пульта
+        folderPickerApp?.let { app ->
+            val actions = buildList {
+                config.folders.forEach { folder ->
+                    val inside = folder.packages.contains(app.packageName)
+                    val prefix = if (inside) "✅ " else "➕ "
+                    add("$prefix📁 ${folder.name}" to {
+                        val updated = config.folders.map { f ->
+                            if (f.id == folder.id) {
+                                val next = if (inside) f.packages - app.packageName else f.packages + app.packageName
+                                f.copy(packages = next)
+                            } else f
+                        }
+                        prefs.saveFolders(updated)
+                        config = prefs.load()
+                        folderPickerApp = null
+                    })
+                }
+                listOf("Кино", "Игры", "ТВ и Инструменты").forEach { preset ->
+                    if (config.folders.none { it.name.equals(preset, ignoreCase = true) }) {
+                        add("✨ Создать папку «$preset»" to {
+                            val id = "f_${System.currentTimeMillis()}"
+                            prefs.saveFolders(config.folders + DockFolder(id, preset, listOf(app.packageName)))
+                            prefs.saveDock(config.dockPackages + "$FOLDER_PREFIX$id")
+                            config = prefs.load()
+                            folderPickerApp = null
+                        })
+                    }
+                }
+                add("Отмена" to { folderPickerApp = null })
+            }
+            ActionMenuDialog(
+                title = app.name,
+                subtitle = "Выбери или создай папку для дока",
+                actions = actions
+            )
+        }
+
+        // 10. Настройки
         if (showSettings) {
             SettingsOverlay(
                 config = config,
@@ -633,6 +747,127 @@ fun MacTvLauncherApp() {
 }
 
 @Composable
+fun FolderMiniIcon(apps: List<AppItem>, sizeDp: Int) {
+    val preview = apps.take(4)
+    val cellSize = (sizeDp * 0.42f).dp
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x44FFFFFF))
+            .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(14.dp))
+            .padding(4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (preview.isEmpty()) {
+            Text("📁", fontSize = (sizeDp * 0.45f).sp)
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                for (row in 0..1) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (col in 0..1) {
+                            val idx = row * 2 + col
+                            val item = preview.getOrNull(idx)
+                            if (item != null) {
+                                Image(
+                                    bitmap = item.icon.asImageBitmap(),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(cellSize).clip(RoundedCornerShape(4.dp))
+                                )
+                            } else {
+                                Spacer(Modifier.size(cellSize))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FolderOverlay(
+    folder: DockFolder,
+    apps: List<AppItem>,
+    fastMode: Boolean,
+    onLaunchApp: (AppItem) -> Unit,
+    onRemoveApp: (AppItem) -> Unit,
+    onClose: () -> Unit
+) {
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(apps.size) {
+        delay(80)
+        runCatching { firstFocus.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC0A0A12)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .width(640.dp)
+                .heightIn(max = 480.dp)
+                .clip(RoundedCornerShape(26.dp))
+                .background(Color(0xE61A1A26))
+                .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(26.dp))
+                .padding(28.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("📁 ${folder.name}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("Зажми OK → убрать из папки", color = Color(0xFF8AB4F8), fontSize = 13.sp)
+            }
+
+            if (apps.isEmpty()) {
+                Text("Папка пуста. Добавь приложения через «Все приложения» или с телефона.", color = Color.Gray, fontSize = 15.sp)
+                Spacer(Modifier.height(16.dp))
+                SettingsButton("Закрыть", fullWidth = true, modifier = Modifier.focusRequester(firstFocus), onClick = onClose)
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(4),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    itemsIndexed(apps, key = { _, a -> a.packageName }) { idx, app ->
+                        var focused by remember { mutableStateOf(false) }
+                        val scale = if (fastMode) 1f else animateFloatAsState(if (focused) 1.08f else 1f, label = "fAppScale").value
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .then(if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier)
+                                .scale(scale)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (focused) Color(0x33FFFFFF) else Color.Transparent)
+                                .border(if (focused) 2.dp else 0.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(16.dp))
+                                .onFocusChanged { focused = it.isFocused }
+                                .tvClickable(
+                                    onClick = { onLaunchApp(app) },
+                                    onLongClick = { onRemoveApp(app) }
+                                )
+                                .padding(10.dp)
+                        ) {
+                            Image(
+                                bitmap = app.icon.asImageBitmap(),
+                                contentDescription = app.name,
+                                modifier = Modifier.size(60.dp).clip(RoundedCornerShape(14.dp))
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(app.name, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun WeatherCardWidget(weather: WeatherData, alpha: Float) {
     val bgColors = when (weather.code) {
         0 -> listOf(Color(0xFF1E88E5).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFFF57C00).copy(alpha = alpha))
@@ -654,38 +889,16 @@ fun WeatherCardWidget(weather: WeatherData, alpha: Float) {
         Text(text = weather.icon, fontSize = 32.sp)
         Column {
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = weather.temp,
-                    color = Color.White,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = weather.condition,
-                    color = Color(0xEEFFFFFF),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(bottom = 2.dp)
-                )
+                Text(weather.temp, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text(weather.condition, color = Color(0xEEFFFFFF), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
             }
-            Text(
-                text = weather.city,
-                color = Color(0xBBFFFFFF),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(weather.city, color = Color(0xBBFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
-fun TopPillButton(
-    text: String,
-    enabled: Boolean,
-    fastMode: Boolean,
-    onClick: () -> Unit
-) {
+fun TopPillButton(text: String, enabled: Boolean, fastMode: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val scale = if (fastMode) {
         if (focused && enabled) 1.06f else 1f
@@ -699,11 +912,7 @@ fun TopPillButton(
             .height(54.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused && enabled) Color(0xFF0A84FF) else Color(0x55181824))
-            .border(
-                width = if (focused && enabled) 2.dp else 1.dp,
-                color = if (focused && enabled) Color.White else Color(0x33FFFFFF),
-                shape = RoundedCornerShape(16.dp)
-            )
+            .border(if (focused && enabled) 2.dp else 1.dp, if (focused && enabled) Color.White else Color(0x33FFFFFF), RoundedCornerShape(16.dp))
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp),
@@ -714,24 +923,14 @@ fun TopPillButton(
 }
 
 @Composable
-fun SourcePickerDialog(
-    sources: List<TvSourceItem>,
-    onSelect: (TvSourceItem) -> Unit,
-    onClose: () -> Unit
-) {
+fun SourcePickerDialog(sources: List<TvSourceItem>, onSelect: (TvSourceItem) -> Unit, onClose: () -> Unit) {
     val firstFocus = remember { FocusRequester() }
-
     LaunchedEffect(Unit) {
         delay(80)
         runCatching { firstFocus.requestFocus() }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xCC0A0A10)),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xCC0A0A10)), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
                 .width(460.dp)
@@ -745,12 +944,7 @@ fun SourcePickerDialog(
             Text("Выбери вход (HDMI / AV)", color = Color.Gray, fontSize = 14.sp)
 
             if (sources.isEmpty()) {
-                Text(
-                    text = "Внешние HDMI-входы не обнаружены (обычно доступно на встроенном Android TV, а не на приставке).",
-                    color = Color(0xFFB0B0C0),
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
+                Text("Внешние HDMI-входы не обнаружены (обычно доступно на встроенном Android TV, а не на приставке).", color = Color(0xFFB0B0C0), fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             } else {
                 sources.forEachIndexed { idx, src ->
                     val icon = when (src.type) {
@@ -768,12 +962,7 @@ fun SourcePickerDialog(
             }
 
             Spacer(Modifier.height(4.dp))
-            SettingsButton(
-                text = "Закрыть",
-                fullWidth = true,
-                modifier = if (sources.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
-                onClick = onClose
-            )
+            SettingsButton("Закрыть", fullWidth = true, modifier = if (sources.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier, onClick = onClose)
         }
     }
 }
@@ -808,10 +997,7 @@ fun DockIconButton(
     val scale = if (fastMode) {
         if (isGrabbed) 1.15f else if (focused && enabled) 1.1f else 1f
     } else {
-        animateFloatAsState(
-            targetValue = if (isGrabbed) 1.2f else if (focused && enabled) 1.16f else 1f,
-            label = "dockScale"
-        ).value
+        animateFloatAsState(if (isGrabbed) 1.2f else if (focused && enabled) 1.16f else 1f, label = "dockScale").value
     }
 
     Box(
@@ -852,6 +1038,23 @@ fun AllAppsOverlay(
     onMoveApp: (index: Int, dx: Int, dy: Int) -> Unit
 ) {
     val firstItemFocus = remember { FocusRequester() }
+    val gridState = rememberLazyGridState()
+
+    val grabbedIndex = remember(apps, grabbedPkg) {
+        if (grabbedPkg == null) -1 else apps.indexOfFirst { it.packageName == grabbedPkg }
+    }
+
+    // Авто-прокрутка сетки вверх и вниз вслед за переносимой иконкой
+    LaunchedEffect(grabbedIndex, isReorderMode) {
+        if (isReorderMode && grabbedIndex >= 0) {
+            val scrollTarget = (grabbedIndex - 6).coerceAtLeast(0)
+            if (fastMode) {
+                gridState.scrollToItem(scrollTarget)
+            } else {
+                gridState.animateScrollToItem(scrollTarget)
+            }
+        }
+    }
 
     LaunchedEffect(enabled, apps.isNotEmpty(), isReorderMode) {
         if (enabled && apps.isNotEmpty() && grabbedPkg == null) {
@@ -886,6 +1089,7 @@ fun AllAppsOverlay(
                 Text(hint, color = Color(0xFF8AB4F8), fontSize = 15.sp)
             }
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(6),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -898,7 +1102,7 @@ fun AllAppsOverlay(
 
                     LaunchedEffect(isGrabbed, index) {
                         if (isGrabbed) {
-                            delay(30)
+                            delay(40)
                             runCatching { grabFocus.requestFocus() }
                         }
                     }
@@ -906,10 +1110,7 @@ fun AllAppsOverlay(
                     val scale = if (fastMode) {
                         if (isGrabbed) 1.08f else 1f
                     } else {
-                        animateFloatAsState(
-                            targetValue = if (isGrabbed) 1.12f else if (focused && enabled) 1.08f else 1f,
-                            label = "appScale"
-                        ).value
+                        animateFloatAsState(if (isGrabbed) 1.12f else if (focused && enabled) 1.08f else 1f, label = "appScale").value
                     }
 
                     Column(
@@ -949,9 +1150,7 @@ fun AllAppsOverlay(
                             Image(
                                 bitmap = app.icon.asImageBitmap(),
                                 contentDescription = app.name,
-                                modifier = Modifier
-                                    .size(62.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                modifier = Modifier.size(62.dp).clip(RoundedCornerShape(14.dp))
                             )
                             if (isGrabbed) {
                                 Text(
@@ -982,24 +1181,14 @@ fun AllAppsOverlay(
 }
 
 @Composable
-fun ActionMenuDialog(
-    title: String,
-    subtitle: String,
-    actions: List<Pair<String, () -> Unit>>
-) {
+fun ActionMenuDialog(title: String, subtitle: String, actions: List<Pair<String, () -> Unit>>) {
     val firstBtnFocus = remember { FocusRequester() }
-
     LaunchedEffect(Unit) {
         delay(80)
         runCatching { firstBtnFocus.requestFocus() }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xB3000000)),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xB3000000)), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
                 .width(380.dp)
@@ -1044,12 +1233,7 @@ fun SettingsOverlay(
         runCatching { closeBtnFocus.requestFocus() }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xE60C0C12)),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xE60C0C12)), contentAlignment = Alignment.Center) {
         Row(
             modifier = Modifier
                 .fillMaxWidth(0.9f)
@@ -1065,28 +1249,17 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.4", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Image(
-                    bitmap = qrBitmap,
-                    contentDescription = "QR",
-                    modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp))
-                )
+                Text("MacTV v2.5", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
                 Spacer(Modifier.weight(1f))
                 SettingsButton("⚙️ Настройки Android", fullWidth = true, onClick = onOpenAndroidSettings)
-                SettingsButton(
-                    text = "Закрыть",
-                    fullWidth = true,
-                    modifier = Modifier.focusRequester(closeBtnFocus),
-                    onClick = onClose
-                )
+                SettingsButton("Закрыть", fullWidth = true, modifier = Modifier.focusRequester(closeBtnFocus), onClick = onClose)
             }
 
             Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .verticalScroll(scrollState),
+                modifier = Modifier.weight(1f).verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("🎨 Внешний вид и Док", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -1109,81 +1282,50 @@ fun SettingsOverlay(
                     prefs.saveDockAlpha(config.dockAlpha + 0.1f); onConfigChanged()
                 })
 
-                SettingsButton(
-                    text = "🌈 Тема фона: ${ThemeNames.getOrElse(config.themeIndex) { ThemeNames[0] }}",
-                    fullWidth = true
-                ) {
+                SettingsButton("🌈 Тема фона: ${ThemeNames.getOrElse(config.themeIndex) { ThemeNames[0] }}", fullWidth = true) {
                     prefs.saveThemeIndex((config.themeIndex + 1) % ThemeNames.size)
                     prefs.clearCustomWallpaper()
                     onConfigChanged()
                 }
 
-                SettingsButton(
-                    text = if (isLoadingWallpaper) "⏳ Загружаю обои..." else "🎲 Случайные HD-обои",
-                    fullWidth = true,
-                    onClick = onLoadRandomWallpaper
-                )
+                SettingsButton(if (isLoadingWallpaper) "⏳ Загружаю обои..." else "🎲 Случайные HD-обои", fullWidth = true, onClick = onLoadRandomWallpaper)
 
-                SettingsButton(
-                    text = if (config.showDockLabels) "🏷 Подписи в доке: ВКЛ" else "🏷 Подписи в доке: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.showDockLabels) "🏷 Подписи в доке: ВКЛ" else "🏷 Подписи в доке: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowDockLabels(!config.showDockLabels); onConfigChanged()
                 }
 
                 Spacer(Modifier.height(6.dp))
                 Text("🧩 Виджеты на главном экране", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
 
-                SettingsButton(
-                    text = if (config.showWeather) "🌤 Виджет погоды: ВКЛ" else "🌤 Виджет погоды: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.showWeather) "🌤 Виджет погоды: ВКЛ" else "🌤 Виджет погоды: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowWeather(!config.showWeather); onConfigChanged()
                 }
 
-                SettingsButton(
-                    text = if (config.showClock) "🕒 Виджет часов: ВКЛ" else "🕒 Виджет часов: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.showClock) "🕒 Виджет часов: ВКЛ" else "🕒 Виджет часов: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowClock(!config.showClock); onConfigChanged()
                 }
 
-                SettingsButton(
-                    text = if (config.showSeconds) "⏱ Секунды на часах: ВКЛ" else "⏱ Секунды на часах: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.showSeconds) "⏱ Секунды на часах: ВКЛ" else "⏱ Секунды на часах: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowSeconds(!config.showSeconds); onConfigChanged()
                 }
 
-                SettingsButton(
-                    text = if (config.showSystemWidget) "⚡ Виджет ОЗУ и Wi-Fi: ВКЛ" else "⚡ Виджет ОЗУ и Wi-Fi: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.showSystemWidget) "⚡ Виджет ОЗУ и Wi-Fi: ВКЛ" else "⚡ Виджет ОЗУ и Wi-Fi: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowSystemWidget(!config.showSystemWidget); onConfigChanged()
                 }
 
                 Spacer(Modifier.height(6.dp))
                 Text("🚀 Система и скорость", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
 
-                SettingsButton(
-                    text = if (config.alwaysOnServer) "🌐 Веб-сервер всегда: ВКЛ" else "🌐 Веб-сервер всегда: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.alwaysOnServer) "🌐 Веб-сервер всегда: ВКЛ" else "🌐 Веб-сервер всегда: ВЫКЛ", fullWidth = true) {
                     prefs.saveAlwaysOnServer(!config.alwaysOnServer); onConfigChanged()
                 }
 
-                SettingsButton(
-                    text = if (config.fastMode) "🚀 Режим «Ракета»: ВКЛ" else "🚀 Режим «Ракета»: ВЫКЛ",
-                    fullWidth = true
-                ) {
+                SettingsButton(if (config.fastMode) "🚀 Режим «Ракета»: ВКЛ" else "🚀 Режим «Ракета»: ВЫКЛ", fullWidth = true) {
                     prefs.saveFastMode(!config.fastMode); onConfigChanged()
                 }
 
                 if (config.hiddenPackages.isNotEmpty()) {
-                    SettingsButton(
-                        text = "👁 Показать скрытые приложения (${config.hiddenPackages.size})",
-                        fullWidth = true
-                    ) {
+                    SettingsButton("👁 Показать скрытые приложения (${config.hiddenPackages.size})", fullWidth = true) {
                         prefs.saveHidden(emptyList()); onConfigChanged()
                     }
                 }
@@ -1194,11 +1336,7 @@ fun SettingsOverlay(
 
 @Composable
 fun SettingStepperRow(label: String, onMinus: () -> Unit, onPlus: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, color = Color.White, fontSize = 16.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SettingsButton(" − ", onClick = onMinus)
@@ -1208,12 +1346,7 @@ fun SettingStepperRow(label: String, onMinus: () -> Unit, onPlus: () -> Unit) {
 }
 
 @Composable
-fun SettingsButton(
-    text: String,
-    fullWidth: Boolean = false,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
+fun SettingsButton(text: String, fullWidth: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
