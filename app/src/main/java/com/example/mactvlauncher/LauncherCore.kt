@@ -4,12 +4,12 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.media.tv.TvContract
-import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -53,6 +54,8 @@ data class LauncherConfig(
     val hiddenPackages: List<String>,
     val city: String,
     val fastMode: Boolean,
+    val alwaysOnServer: Boolean,
+    val autoLaunchPackage: String,
     val showWeather: Boolean,
     val showClock: Boolean,
     val showSeconds: Boolean,
@@ -84,6 +87,8 @@ class LauncherPrefs(private val context: Context) {
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
             fastMode = prefs.getBoolean("fast_mode", false),
+            alwaysOnServer = prefs.getBoolean("always_on_server", false),
+            autoLaunchPackage = prefs.getString("auto_launch_pkg", "") ?: "",
             showWeather = prefs.getBoolean("show_weather", true),
             showClock = prefs.getBoolean("show_clock", true),
             showSeconds = prefs.getBoolean("show_seconds", false),
@@ -115,6 +120,14 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveFastMode(enabled: Boolean) {
         prefs.edit().putBoolean("fast_mode", enabled).apply()
+    }
+
+    fun saveAlwaysOnServer(enabled: Boolean) {
+        prefs.edit().putBoolean("always_on_server", enabled).apply()
+    }
+
+    fun saveAutoLaunchPackage(pkg: String) {
+        prefs.edit().putString("auto_launch_pkg", pkg.trim()).apply()
     }
 
     fun saveShowWeather(show: Boolean) {
@@ -164,6 +177,81 @@ class LauncherPrefs(private val context: Context) {
     }
 
     fun getWallpaperFile(): File = File(context.filesDir, "custom_wallpaper.jpg")
+
+    fun exportBackupJson(): String {
+        val c = load()
+        return JSONObject().apply {
+            put("dock", c.dockPackages.joinToString(","))
+            put("apps_order", c.allAppsOrder.joinToString(","))
+            put("hidden", c.hiddenPackages.joinToString(","))
+            put("city", c.city)
+            put("fast_mode", c.fastMode)
+            put("always_on_server", c.alwaysOnServer)
+            put("auto_launch_pkg", c.autoLaunchPackage)
+            put("show_weather", c.showWeather)
+            put("show_clock", c.showClock)
+            put("show_seconds", c.showSeconds)
+            put("show_sys_widget", c.showSystemWidget)
+            put("show_dock_labels", c.showDockLabels)
+            put("dock_alpha", c.dockAlpha.toDouble())
+            put("theme_idx", c.themeIndex)
+            put("icon_size", c.iconSizeDp)
+            put("max_dock", c.maxDockApps)
+        }.toString(2)
+    }
+
+    fun importBackupJson(jsonStr: String): Boolean {
+        return try {
+            val j = JSONObject(jsonStr)
+            prefs.edit().apply {
+                if (j.has("dock")) putString("dock", j.optString("dock"))
+                if (j.has("apps_order")) putString("apps_order", j.optString("apps_order"))
+                if (j.has("hidden")) putString("hidden", j.optString("hidden"))
+                if (j.has("city")) putString("city", j.optString("city", "Санкт-Петербург"))
+                if (j.has("fast_mode")) putBoolean("fast_mode", j.optBoolean("fast_mode"))
+                if (j.has("always_on_server")) putBoolean("always_on_server", j.optBoolean("always_on_server"))
+                if (j.has("auto_launch_pkg")) putString("auto_launch_pkg", j.optString("auto_launch_pkg"))
+                if (j.has("show_weather")) putBoolean("show_weather", j.optBoolean("show_weather", true))
+                if (j.has("show_clock")) putBoolean("show_clock", j.optBoolean("show_clock", true))
+                if (j.has("show_seconds")) putBoolean("show_seconds", j.optBoolean("show_seconds", false))
+                if (j.has("show_sys_widget")) putBoolean("show_sys_widget", j.optBoolean("show_sys_widget", true))
+                if (j.has("show_dock_labels")) putBoolean("show_dock_labels", j.optBoolean("show_dock_labels", false))
+                if (j.has("dock_alpha")) putFloat("dock_alpha", j.optDouble("dock_alpha", 0.55).toFloat())
+                if (j.has("theme_idx")) putInt("theme_idx", j.optInt("theme_idx", 0))
+                if (j.has("icon_size")) putInt("icon_size", j.optInt("icon_size", 56))
+                if (j.has("max_dock")) putInt("max_dock", j.optInt("max_dock", 7))
+            }.apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
+    return try {
+        val url = URL("https://picsum.photos/1920/1080?random=${System.currentTimeMillis()}")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("User-Agent", "MacTvLauncher/2.4")
+        }
+        val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) } ?: return false
+        val dst = prefs.getWallpaperFile()
+        FileOutputStream(dst).use { out ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        }
+        bmp.recycle()
+        prefs.bumpWallpaperVersion()
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+suspend fun downloadRandomWallpaper(prefs: LauncherPrefs): Boolean = withContext(Dispatchers.IO) {
+    downloadRandomWallpaperSync(prefs)
 }
 
 fun loadInstalledApps(context: Context): List<AppItem> {
@@ -281,7 +369,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/2.3")
+        setRequestProperty("User-Agent", "MacTvLauncher/2.4")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
