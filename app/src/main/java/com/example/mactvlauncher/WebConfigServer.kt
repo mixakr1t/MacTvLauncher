@@ -12,6 +12,7 @@ class WebConfigServer(
     private val prefs: LauncherPrefs,
     private val allAppsProvider: () -> List<AppItem>,
     private val onConfigUpdated: () -> Unit,
+    private val onInstallApk: (File) -> Unit,
     port: Int = 8765
 ) : NanoHTTPD("0.0.0.0", port) {
 
@@ -29,9 +30,9 @@ class WebConfigServer(
                 session.parseBody(files)
             } catch (_: Exception) {}
 
+            val params = session.parameters
             when (session.uri) {
                 "/save" -> {
-                    val params = session.parameters
                     params["city"]?.firstOrNull()?.let { prefs.saveCity(it) }
                     params["iconSize"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveIconSize(it) }
                     params["maxDock"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveMaxDockApps(it) }
@@ -52,6 +53,35 @@ class WebConfigServer(
                         prefs.saveDock(list)
                     }
                     onConfigUpdated()
+                }
+                "/install-apk" -> {
+                    val tempPath = files["apk"]
+                    if (tempPath != null) {
+                        val dst = File(context.cacheDir, "incoming.apk")
+                        File(tempPath).copyTo(dst, overwrite = true)
+                        onInstallApk(dst)
+                    }
+                }
+                "/create-folder" -> {
+                    val name = params["folderName"]?.firstOrNull()?.trim().orEmpty()
+                    val pkgs = params["folderApps"]?.filter { it.isNotBlank() }.orEmpty()
+                    if (name.isNotBlank()) {
+                        val cfg = prefs.load()
+                        val id = "f_${System.currentTimeMillis()}"
+                        val updated = cfg.folders + DockFolder(id, name, pkgs)
+                        prefs.saveFolders(updated)
+                        prefs.saveDock(cfg.dockPackages + "$FOLDER_PREFIX$id")
+                        onConfigUpdated()
+                    }
+                }
+                "/delete-folder" -> {
+                    val id = params["folderId"]?.firstOrNull().orEmpty()
+                    if (id.isNotBlank()) {
+                        val cfg = prefs.load()
+                        prefs.saveFolders(cfg.folders.filterNot { it.id == id })
+                        prefs.saveDock(cfg.dockPackages.filterNot { it == "$FOLDER_PREFIX$id" })
+                        onConfigUpdated()
+                    }
                 }
                 "/wallpaper" -> {
                     val tempPath = files["wallpaper"]
@@ -118,9 +148,15 @@ class WebConfigServer(
         val alphaPct = (cfg.dockAlpha * 100).toInt()
         val hasCustomWp = prefs.getWallpaperFile().exists()
 
-        val allAppsJs = apps.joinToString(",") { app ->
-            """{"pkg":"${escapeJs(app.packageName)}","name":"${escapeJs(app.name)}"}"""
-        }
+        val allAppsJs = buildList {
+            cfg.folders.forEach { f ->
+                add("""{"pkg":"$FOLDER_PREFIX${escapeJs(f.id)}","name":"📁 ${escapeJs(f.name)}"}""")
+            }
+            apps.forEach { app ->
+                add("""{"pkg":"${escapeJs(app.packageName)}","name":"${escapeJs(app.name)}"}""")
+            }
+        }.joinToString(",")
+
         val dockJs = cfg.dockPackages.joinToString(",") { pkg ->
             """"${escapeJs(pkg)}""""
         }
@@ -130,6 +166,26 @@ class WebConfigServer(
             apps.forEach { app ->
                 val sel = if (cfg.autoLaunchPackage == app.packageName) "selected" else ""
                 append("""<option value="${escapeJs(app.packageName)}" $sel>${escapeJs(app.name)}</option>""")
+            }
+        }
+
+        val folderAppCheckboxes = apps.joinToString("") { app ->
+            """<label class="chk-row"><input type="checkbox" name="folderApps" value="${escapeJs(app.packageName)}"> <span>${escapeJs(app.name)}</span></label>"""
+        }
+
+        val existingFoldersHtml = if (cfg.folders.isEmpty()) {
+            """<div style="color:#888;font-size:14px;margin-bottom:12px;">Папок пока нет — создай ниже</div>"""
+        } else {
+            cfg.folders.joinToString("") { f ->
+                """
+                <div class="app-item" style="margin-bottom:8px;">
+                    <span>📁 ${escapeJs(f.name)} (${f.packages.size} шт.)</span>
+                    <form action="/delete-folder" method="POST" style="margin:0;">
+                        <input type="hidden" name="folderId" value="${escapeJs(f.id)}">
+                        <button type="submit" class="mini-btn del">Удалить</button>
+                    </form>
+                </div>
+                """.trimIndent()
             }
         }
 
@@ -175,162 +231,72 @@ class WebConfigServer(
                 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
                 body {
                     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Roboto, sans-serif;
-                    background: #0b0b10;
-                    color: #f5f5f7;
-                    margin: 0;
-                    padding: 18px 16px 100px;
+                    background: #0b0b10; color: #f5f5f7; margin: 0; padding: 18px 16px 100px;
                 }
-                .header {
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                    margin-bottom: 20px;
-                }
+                .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
                 .header h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.5px; }
-                .badge {
-                    background: rgba(10, 132, 255, 0.2);
-                    color: #64b5f6;
-                    padding: 5px 10px;
-                    border-radius: 20px;
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                .card {
-                    background: #171720;
-                    border: 1px solid rgba(255,255,255,0.08);
-                    border-radius: 20px;
-                    padding: 18px;
-                    margin-bottom: 16px;
-                }
-                .card-title {
-                    font-size: 13px;
-                    text-transform: uppercase;
-                    letter-spacing: 0.8px;
-                    color: #8e8e93;
-                    margin: 0 0 14px;
-                    font-weight: 600;
-                }
+                .badge { background: rgba(10, 132, 255, 0.2); color: #64b5f6; padding: 5px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
+                .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
+                .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 14px; font-weight: 600; }
                 input[type="text"], select {
-                    width: 100%;
-                    padding: 13px 14px;
-                    border-radius: 12px;
-                    border: 1px solid rgba(255,255,255,0.1);
-                    background: #232330;
-                    color: #fff;
-                    font-size: 16px;
-                    outline: none;
-                    margin-bottom: 14px;
+                    width: 100%; padding: 13px 14px; border-radius: 12px;
+                    border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff;
+                    font-size: 16px; outline: none; margin-bottom: 14px;
                 }
                 input[type="text"]:focus, select:focus { border-color: #0a84ff; }
                 .slider-block { margin-bottom: 16px; }
-                .slider-head {
-                    display: flex;
-                    justify-content: space-between;
-                    font-size: 15px;
-                    margin-bottom: 8px;
-                }
+                .slider-head { display: flex; justify-content: space-between; font-size: 15px; margin-bottom: 8px; }
                 .slider-val { color: #0a84ff; font-weight: 600; }
                 input[type="range"] { width: 100%; accent-color: #0a84ff; height: 6px; }
-                .row-toggle {
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                    padding: 12px 0;
-                    border-bottom: 1px solid rgba(255,255,255,0.06);
-                    font-size: 16px;
-                }
+                .row-toggle { display: flex; align-items: center; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 16px; }
                 .row-toggle:last-child { border-bottom: none; padding-bottom: 0; }
                 .switch { position: relative; width: 50px; height: 28px; flex-shrink: 0; }
                 .switch input { opacity: 0; width: 0; height: 0; }
-                .slider-sw {
-                    position: absolute; cursor: pointer; inset: 0;
-                    background: #333344; border-radius: 28px; transition: .2s;
-                }
-                .slider-sw:before {
-                    position: absolute; content: ""; height: 22px; width: 22px;
-                    left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: .2s;
-                }
+                .slider-sw { position: absolute; cursor: pointer; inset: 0; background: #333344; border-radius: 28px; transition: .2s; }
+                .slider-sw:before { position: absolute; content: ""; height: 22px; width: 22px; left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: .2s; }
                 .switch input:checked + .slider-sw { background: #30d158; }
                 .switch input:checked + .slider-sw:before { transform: translateX(22px); }
 
-                .swatches {
-                    display: grid;
-                    grid-template-columns: repeat(5, 1fr);
-                    gap: 8px;
-                    margin-bottom: 12px;
-                }
-                .swatch {
-                    height: 56px;
-                    border-radius: 12px;
-                    display: flex;
-                    align-items: flex-end;
-                    justify-content: center;
-                    padding-bottom: 6px;
-                    font-size: 11px;
-                    font-weight: 600;
-                    border: 2px solid transparent;
-                    cursor: pointer;
-                }
+                .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 12px; }
+                .swatch { height: 56px; border-radius: 12px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6px; font-size: 11px; font-weight: 600; border: 2px solid transparent; cursor: pointer; }
                 .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px #0a84ff; }
 
-                .file-box {
-                    display: block;
-                    background: #232330;
-                    border: 1px dashed rgba(255,255,255,0.2);
-                    border-radius: 14px;
-                    padding: 14px;
-                    text-align: center;
-                    margin-bottom: 10px;
-                    font-size: 14px;
-                    color: #ccc;
-                }
+                .file-box { display: block; background: #232330; border: 1px dashed rgba(255,255,255,0.2); border-radius: 14px; padding: 14px; text-align: center; margin-bottom: 10px; font-size: 14px; color: #ccc; }
                 .dock-list, .all-apps-list { display: flex; flex-direction: column; gap: 8px; }
-                .all-apps-list { max-height: 260px; overflow-y: auto; margin-top: 10px; }
-                .app-item {
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                    background: #232330;
-                    padding: 10px 12px;
-                    border-radius: 12px;
-                    font-size: 15px;
-                }
+                .all-apps-list, .chk-box { max-height: 220px; overflow-y: auto; margin-top: 10px; }
+                .chk-box { background: #1f1f2b; border-radius: 12px; padding: 10px; margin-bottom: 12px; }
+                .chk-row { display: flex; align-items: center; gap: 10px; padding: 7px 4px; font-size: 15px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+                .app-item { display: flex; align-items: center; justify-content: space-between; background: #232330; padding: 10px 12px; border-radius: 12px; font-size: 15px; }
                 .app-actions { display: flex; gap: 6px; }
-                .mini-btn {
-                    background: #323244; color: #fff; border: none;
-                    border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600;
-                }
+                .mini-btn { background: #323244; color: #fff; border: none; border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600; }
                 .mini-btn.add { background: #0a84ff; }
                 .mini-btn.del { background: rgba(255, 69, 58, 0.25); color: #ff6961; }
 
-                .btn {
-                    display: block; text-align: center; text-decoration: none;
-                    width: 100%; padding: 15px; border: none; border-radius: 14px;
-                    background: #0a84ff; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
-                }
+                .btn { display: block; text-align: center; text-decoration: none; width: 100%; padding: 15px; border: none; border-radius: 14px; background: #0a84ff; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
                 .btn.secondary { background: #2c2c3a; }
+                .btn.green { background: #30d158; color: #000; }
                 .btn.purple { background: #5e5ce6; margin-top: 10px; }
                 .btn.danger { background: rgba(255, 69, 58, 0.2); color: #ff6961; }
 
-                .save-bar {
-                    position: fixed; bottom: 0; left: 0; right: 0;
-                    padding: 14px 16px 22px;
-                    background: rgba(11, 11, 16, 0.92);
-                    backdrop-filter: blur(12px);
-                    border-top: 1px solid rgba(255,255,255,0.08);
-                }
-                .toast {
-                    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
-                    background: #30d158; color: #000; padding: 10px 18px;
-                    border-radius: 20px; font-weight: 700; font-size: 14px; z-index: 99;
-                }
+                .save-bar { position: fixed; bottom: 0; left: 0; right: 0; padding: 14px 16px 22px; background: rgba(11, 11, 16, 0.92); backdrop-filter: blur(12px); border-top: 1px solid rgba(255,255,255,0.08); }
+                .toast { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); background: #30d158; color: #000; padding: 10px 18px; border-radius: 20px; font-weight: 700; font-size: 14px; z-index: 99; }
             </style>
         </head>
         <body>
             $toastHtml
             <div class="header">
                 <h1>MacTV Control</h1>
-                <span class="badge">v2.4 Online</span>
+                <span class="badge">v2.5 Online</span>
+            </div>
+
+            <div class="card">
+                <p class="card-title">📦 Установить APK на телевизор</p>
+                <form action="/install-apk" method="POST" enctype="multipart/form-data">
+                    <label class="file-box">
+                        <input type="file" name="apk" accept=".apk,application/vnd.android.package-archive" required style="width:100%;color:#fff;">
+                    </label>
+                    <button class="btn green" type="submit">📲 Отправить и установить APK</button>
+                </form>
             </div>
 
             <div class="card">
@@ -345,6 +311,16 @@ class WebConfigServer(
                     <button class="btn purple" type="submit">🎲 Случайные красивые обои (HD)</button>
                 </form>
                 $resetWpBtn
+            </div>
+
+            <div class="card">
+                <p class="card-title">📁 Папки в доке</p>
+                $existingFoldersHtml
+                <form action="/create-folder" method="POST">
+                    <input type="text" name="folderName" placeholder="Название новой папки (напр. Кино)" required>
+                    <div class="chk-box">$folderAppCheckboxes</div>
+                    <button class="btn secondary" type="submit">➕ Создать папку и добавить в док</button>
+                </form>
             </div>
 
             <form id="mainForm" action="/save" method="POST">
@@ -413,7 +389,7 @@ class WebConfigServer(
                     <p class="card-title">🚀 Порядок иконок в доке</p>
                     <div id="dockList" class="dock-list"></div>
                     <p class="card-title" style="margin-top:18px;">➕ Добавить в док</p>
-                    <input type="text" id="appSearch" placeholder="Поиск приложения..." oninput="renderApps()" style="margin-bottom:8px;">
+                    <input type="text" id="appSearch" placeholder="Поиск приложения или папки..." oninput="renderApps()" style="margin-bottom:8px;">
                     <div id="allAppsList" class="all-apps-list"></div>
                 </div>
 
