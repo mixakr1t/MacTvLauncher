@@ -29,6 +29,8 @@ data class LauncherConfig(
     val city: String,
     val fastMode: Boolean,
     val showWeather: Boolean,
+    val iconSizeDp: Int,
+    val maxDockApps: Int,
     val wallpaperVersion: Long
 )
 
@@ -37,12 +39,14 @@ class LauncherPrefs(private val context: Context) {
 
     fun load(): LauncherConfig {
         val dockRaw = prefs.getString("dock", "") ?: ""
-        val dockList = if (dockRaw.isBlank()) emptyList() else dockRaw.split(",")
+        val dockList = if (dockRaw.isBlank()) emptyList() else dockRaw.split(",").filter { it.isNotBlank() }
         return LauncherConfig(
             dockPackages = dockList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
             fastMode = prefs.getBoolean("fast_mode", false),
             showWeather = prefs.getBoolean("show_weather", true),
+            iconSizeDp = prefs.getInt("icon_size", 56).coerceIn(40, 96),
+            maxDockApps = prefs.getInt("max_dock", 6).coerceIn(3, 10),
             wallpaperVersion = prefs.getLong("wp_ver", 0L)
         )
     }
@@ -61,6 +65,14 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveShowWeather(show: Boolean) {
         prefs.edit().putBoolean("show_weather", show).apply()
+    }
+
+    fun saveIconSize(size: Int) {
+        prefs.edit().putInt("icon_size", size.coerceIn(40, 96)).apply()
+    }
+
+    fun saveMaxDockApps(count: Int) {
+        prefs.edit().putInt("max_dock", count.coerceIn(3, 10)).apply()
     }
 
     fun bumpWallpaperVersion() {
@@ -104,9 +116,9 @@ fun launchApp(context: Context, packageName: String) {
 
 private fun drawableToBitmap(drawable: Drawable): Bitmap {
     if (drawable is BitmapDrawable && drawable.bitmap != null) {
-        return Bitmap.createScaledBitmap(drawable.bitmap, 128, 128, true)
+        return Bitmap.createScaledBitmap(drawable.bitmap, 160, 160, true)
     }
-    val bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+    val bmp = Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     drawable.setBounds(0, 0, canvas.width, canvas.height)
     drawable.draw(canvas)
