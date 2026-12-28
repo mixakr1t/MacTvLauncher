@@ -2,6 +2,8 @@ package com.example.mactvlauncher
 
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -13,11 +15,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.*
@@ -67,6 +68,7 @@ private val ThemeGradients = listOf(
 fun MacTvLauncherApp() {
     val context = LocalContext.current
     val prefs = remember { LauncherPrefs(context) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var config by remember { mutableStateOf(prefs.load()) }
     var allApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
@@ -74,6 +76,7 @@ fun MacTvLauncherApp() {
     var systemText by remember { mutableStateOf("") }
     var currentTime by remember { mutableStateOf("") }
     var currentDate by remember { mutableStateOf("") }
+    var serverStatus by remember { mutableStateOf("🟢 Сервер готов") }
 
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -120,9 +123,17 @@ fun MacTvLauncherApp() {
                 context = context,
                 prefs = prefs,
                 allAppsProvider = { allApps },
-                onConfigUpdated = { config = prefs.load() }
+                onConfigUpdated = {
+                    mainHandler.post { config = prefs.load() }
+                },
+                port = 8765
             )
-            try { server.start() } catch (_: Exception) {}
+            try {
+                server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                serverStatus = "🟢 Открывай с телефона (один Wi-Fi)"
+            } catch (e: Exception) {
+                serverStatus = "🔴 Ошибка порта: ${e.message}"
+            }
         }
         onDispose { server?.stop() }
     }
@@ -152,7 +163,6 @@ fun MacTvLauncherApp() {
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // 1. Фон
         if (wallpaperBitmap != null) {
             Image(
                 bitmap = wallpaperBitmap,
@@ -169,7 +179,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 2. Верхняя панель с виджетами
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -212,7 +221,6 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 3. Нижний macOS Док (долгое нажатие OK на иконке -> переместить / убрать)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -279,7 +287,6 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 4. Экран "Все приложения" (долгое нажатие OK -> добавить в док / скрыть)
         if (showAllApps) {
             AllAppsOverlay(
                 apps = visibleApps,
@@ -293,7 +300,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 5. Контекстное меню для иконки В ДОКЕ (перемещение влево/вправо, удаление)
         dockActionApp?.let { app ->
             val currentIdx = config.dockPackages.indexOf(app.packageName)
             ActionMenuDialog(
@@ -334,7 +340,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 6. Контекстное меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ" (добавить в док / скрыть)
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -364,11 +369,11 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 7. Расширенные настройки
         if (showSettings) {
             SettingsOverlay(
                 config = config,
                 prefs = prefs,
+                serverStatus = serverStatus,
                 onConfigChanged = { config = prefs.load() },
                 onOpenAndroidSettings = {
                     showSettings = false
@@ -540,11 +545,12 @@ fun ActionMenuDialog(
 fun SettingsOverlay(
     config: LauncherConfig,
     prefs: LauncherPrefs,
+    serverStatus: String,
     onConfigChanged: () -> Unit,
     onOpenAndroidSettings: () -> Unit,
     onClose: () -> Unit
 ) {
-    val url = remember { "http://${getLocalIpAddress()}:8080" }
+    val url = remember { "http://${getLocalIpAddress()}:8765" }
     val qrBitmap = remember(url) { generateQrBitmap(url).asImageBitmap() }
     val scrollState = rememberScrollState()
 
@@ -564,11 +570,10 @@ fun SettingsOverlay(
                 .padding(28.dp),
             horizontalArrangement = Arrangement.spacedBy(28.dp)
         ) {
-            // Левая колонка: QR-код и быстрые кнопки
             Column(
                 modifier = Modifier.width(240.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("MacTV v2.0", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(
@@ -577,13 +582,12 @@ fun SettingsOverlay(
                     modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp))
                 )
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                Text("Настройка обоев и города с телефона", color = Color.Gray, fontSize = 12.sp)
+                Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
                 Spacer(Modifier.weight(1f))
                 SettingsButton("⚙️ Настройки Android", fullWidth = true, onClick = onOpenAndroidSettings)
                 SettingsButton("Закрыть", fullWidth = true, onClick = onClose)
             }
 
-            // Правая колонка: все настройки со скроллом
             Column(
                 modifier = Modifier
                     .weight(1f)
