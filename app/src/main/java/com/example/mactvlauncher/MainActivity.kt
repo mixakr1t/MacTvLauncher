@@ -4,20 +4,19 @@ import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,12 +28,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -42,7 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import fi.iki.elonen.NanoHTTPD
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -64,11 +72,69 @@ private val ThemeGradients = listOf(
     listOf(Color(0xFF2B1055), Color(0xFF753A88), Color(0xFFCC2B5E), Color(0xFF1C1026))
 )
 
+// Надёжная обработка короткого и долгого нажатия OK (и кнопки Menu) с любого ТВ-пульта
+fun Modifier.tvClickable(
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
+): Modifier = composed {
+    val scope = rememberCoroutineScope()
+    var longPressJob by remember { mutableStateOf<Job?>(null) }
+    var longPressTriggered by remember { mutableStateOf(false) }
+
+    this
+        .focusProperties { canFocus = enabled }
+        .onPreviewKeyEvent { event ->
+            if (!enabled) return@onPreviewKeyEvent false
+            val keyCode = event.nativeKeyEvent.keyCode
+            val isOkKey = keyCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == AndroidKeyEvent.KEYCODE_ENTER ||
+                keyCode == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
+            val isMenuKey = keyCode == AndroidKeyEvent.KEYCODE_MENU
+
+            if (isMenuKey && event.type == KeyEventType.KeyDown && onLongClick != null) {
+                onLongClick()
+                return@onPreviewKeyEvent true
+            }
+
+            if (!isOkKey) return@onPreviewKeyEvent false
+
+            when (event.type) {
+                KeyEventType.KeyDown -> {
+                    if (event.nativeKeyEvent.repeatCount == 0) {
+                        longPressTriggered = false
+                        longPressJob?.cancel()
+                        if (onLongClick != null) {
+                            longPressJob = scope.launch {
+                                delay(450)
+                                longPressTriggered = true
+                                onLongClick()
+                            }
+                        }
+                    }
+                    true
+                }
+                KeyEventType.KeyUp -> {
+                    longPressJob?.cancel()
+                    longPressJob = null
+                    if (!longPressTriggered) {
+                        onClick()
+                    }
+                    longPressTriggered = false
+                    true
+                }
+                else -> false
+            }
+        }
+        .clickable(enabled = enabled, onClick = onClick)
+}
+
 @Composable
 fun MacTvLauncherApp() {
     val context = LocalContext.current
     val prefs = remember { LauncherPrefs(context) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val homeFocusRequester = remember { FocusRequester() }
 
     var config by remember { mutableStateOf(prefs.load()) }
     var allApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
@@ -82,6 +148,16 @@ fun MacTvLauncherApp() {
     var showSettings by remember { mutableStateOf(false) }
     var dockActionApp by remember { mutableStateOf<AppItem?>(null) }
     var drawerActionApp by remember { mutableStateOf<AppItem?>(null) }
+
+    val homeInteractive = !showAllApps && !showSettings && dockActionApp == null && drawerActionApp == null
+
+    // Возвращаем фокус в док, когда все окна закрыты
+    LaunchedEffect(homeInteractive) {
+        if (homeInteractive) {
+            delay(80)
+            runCatching { homeFocusRequester.requestFocus() }
+        }
+    }
 
     LaunchedEffect(Unit) {
         allApps = loadInstalledApps(context)
@@ -163,6 +239,7 @@ fun MacTvLauncherApp() {
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        // 1. Фон
         if (wallpaperBitmap != null) {
             Image(
                 bitmap = wallpaperBitmap,
@@ -179,6 +256,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 2. Верхняя панель
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -210,6 +288,7 @@ fun MacTvLauncherApp() {
             DockIconButton(
                 boxSizeDp = 54,
                 fastMode = config.fastMode,
+                enabled = homeInteractive,
                 onClick = { showSettings = true }
             ) {
                 Icon(
@@ -221,6 +300,7 @@ fun MacTvLauncherApp() {
             }
         }
 
+        // 3. Нижний macOS Док
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -240,6 +320,8 @@ fun MacTvLauncherApp() {
                     DockIconButton(
                         boxSizeDp = boxSize,
                         fastMode = config.fastMode,
+                        enabled = homeInteractive,
+                        modifier = Modifier.focusRequester(homeFocusRequester),
                         onClick = { showAllApps = true }
                     ) {
                         Icon(
@@ -260,6 +342,7 @@ fun MacTvLauncherApp() {
                         DockIconButton(
                             boxSizeDp = boxSize,
                             fastMode = config.fastMode,
+                            enabled = homeInteractive,
                             onClick = { launchApp(context, app.packageName) },
                             onLongClick = { dockActionApp = app }
                         ) {
@@ -287,11 +370,13 @@ fun MacTvLauncherApp() {
             }
         }
 
+        // 4. Экран "Все приложения"
         if (showAllApps) {
             AllAppsOverlay(
                 apps = visibleApps,
                 dockPackages = config.dockPackages,
                 fastMode = config.fastMode,
+                enabled = drawerActionApp == null,
                 onAppClick = {
                     showAllApps = false
                     launchApp(context, it.packageName)
@@ -300,6 +385,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 5. Меню для иконки В ДОКЕ (зажатие OK или Menu)
         dockActionApp?.let { app ->
             val currentIdx = config.dockPackages.indexOf(app.packageName)
             ActionMenuDialog(
@@ -340,6 +426,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 6. Меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ" (зажатие OK или Menu)
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -369,6 +456,7 @@ fun MacTvLauncherApp() {
             )
         }
 
+        // 7. Настройки
         if (showSettings) {
             SettingsOverlay(
                 config = config,
@@ -399,53 +487,60 @@ fun GlassWidget(alpha: Float, content: @Composable () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DockIconButton(
     boxSizeDp: Int,
     fastMode: Boolean,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale = if (fastMode) {
-        if (focused) 1.1f else 1f
+        if (focused && enabled) 1.1f else 1f
     } else {
-        animateFloatAsState(if (focused) 1.16f else 1f, label = "dockScale").value
+        animateFloatAsState(if (focused && enabled) 1.16f else 1f, label = "dockScale").value
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .scale(scale)
             .size(boxSizeDp.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) Color(0x55FFFFFF) else Color(0x22FFFFFF))
+            .background(if (focused && enabled) Color(0x55FFFFFF) else Color(0x22FFFFFF))
             .border(
-                width = if (focused) 2.5.dp else 0.dp,
-                color = if (focused) Color.White else Color.Transparent,
+                width = if (focused && enabled) 2.5.dp else 0.dp,
+                color = if (focused && enabled) Color.White else Color.Transparent,
                 shape = RoundedCornerShape(16.dp)
             )
             .onFocusChanged { focused = it.isFocused }
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
-            ),
+            .tvClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center
     ) {
         content()
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AllAppsOverlay(
     apps: List<AppItem>,
     dockPackages: List<String>,
     fastMode: Boolean,
+    enabled: Boolean,
     onAppClick: (AppItem) -> Unit,
     onAppLongClick: (AppItem) -> Unit
 ) {
+    val firstItemFocus = remember { FocusRequester() }
+
+    LaunchedEffect(enabled, apps.isNotEmpty()) {
+        if (enabled && apps.isNotEmpty()) {
+            delay(80)
+            runCatching { firstItemFocus.requestFocus() }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -459,31 +554,33 @@ fun AllAppsOverlay(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Все приложения", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("Зажми OK на иконке → добавить в док", color = Color(0xFF8AB4F8), fontSize = 15.sp)
+                Text("Зажми OK (или Menu) → добавить в док", color = Color(0xFF8AB4F8), fontSize = 15.sp)
             }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(6),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                items(apps, key = { it.packageName }) { app ->
+                itemsIndexed(apps, key = { _, app -> app.packageName }) { index, app ->
                     var focused by remember { mutableStateOf(false) }
                     val inDock = dockPackages.contains(app.packageName)
-                    val scale = if (fastMode) 1f else animateFloatAsState(if (focused) 1.08f else 1f, label = "appScale").value
+                    val scale = if (fastMode) 1f else animateFloatAsState(if (focused && enabled) 1.08f else 1f, label = "appScale").value
 
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
+                            .then(if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier)
                             .scale(scale)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (focused) Color(0x33FFFFFF) else Color.Transparent)
+                            .background(if (focused && enabled) Color(0x33FFFFFF) else Color.Transparent)
                             .border(
-                                if (focused) 2.dp else 0.dp,
-                                if (focused) Color.White else Color.Transparent,
+                                if (focused && enabled) 2.dp else 0.dp,
+                                if (focused && enabled) Color.White else Color.Transparent,
                                 RoundedCornerShape(16.dp)
                             )
                             .onFocusChanged { focused = it.isFocused }
-                            .combinedClickable(
+                            .tvClickable(
+                                enabled = enabled,
                                 onClick = { onAppClick(app) },
                                 onLongClick = { onAppLongClick(app) }
                             )
@@ -517,6 +614,13 @@ fun ActionMenuDialog(
     subtitle: String,
     actions: List<Pair<String, () -> Unit>>
 ) {
+    val firstBtnFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { firstBtnFocus.requestFocus() }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -534,8 +638,13 @@ fun ActionMenuDialog(
         ) {
             Text(title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(subtitle, color = Color.Gray, fontSize = 14.sp, modifier = Modifier.padding(bottom = 6.dp))
-            actions.forEach { (label, onClick) ->
-                SettingsButton(text = label, fullWidth = true, onClick = onClick)
+            actions.forEachIndexed { idx, (label, onClick) ->
+                SettingsButton(
+                    text = label,
+                    fullWidth = true,
+                    modifier = if (idx == 0) Modifier.focusRequester(firstBtnFocus) else Modifier,
+                    onClick = onClick
+                )
             }
         }
     }
@@ -553,6 +662,12 @@ fun SettingsOverlay(
     val url = remember { "http://${getLocalIpAddress()}:8765" }
     val qrBitmap = remember(url) { generateQrBitmap(url).asImageBitmap() }
     val scrollState = rememberScrollState()
+    val closeBtnFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { closeBtnFocus.requestFocus() }
+    }
 
     Box(
         modifier = Modifier
@@ -575,7 +690,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.0", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(
                     bitmap = qrBitmap,
                     contentDescription = "QR",
@@ -585,7 +700,12 @@ fun SettingsOverlay(
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
                 Spacer(Modifier.weight(1f))
                 SettingsButton("⚙️ Настройки Android", fullWidth = true, onClick = onOpenAndroidSettings)
-                SettingsButton("Закрыть", fullWidth = true, onClick = onClose)
+                SettingsButton(
+                    text = "Закрыть",
+                    fullWidth = true,
+                    modifier = Modifier.focusRequester(closeBtnFocus),
+                    onClick = onClose
+                )
             }
 
             Column(
@@ -700,15 +820,20 @@ fun SettingStepperRow(label: String, onMinus: () -> Unit, onPlus: () -> Unit) {
 }
 
 @Composable
-fun SettingsButton(text: String, fullWidth: Boolean = false, onClick: () -> Unit) {
+fun SettingsButton(
+    text: String,
+    fullWidth: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
             .clip(RoundedCornerShape(12.dp))
             .background(if (focused) Color(0xFF0A84FF) else Color(0xFF2A2A38))
             .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .tvClickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 11.dp)
     ) {
         Text(text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
