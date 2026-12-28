@@ -238,9 +238,21 @@ suspend fun fetchWeather(city: String): String = withContext(Dispatchers.IO) {
 
 fun getLocalIpAddress(): String {
     return try {
-        NetworkInterface.getNetworkInterfaces().toList()
+        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .filterNot {
+                val n = it.name.lowercase()
+                n.startsWith("tun") || n.startsWith("wg") || n.startsWith("ppp") || n.startsWith("dummy")
+            }
+
+        val preferred = interfaces.sortedByDescending {
+            val n = it.name.lowercase()
+            n.startsWith("wlan") || n.startsWith("eth")
+        }
+
+        preferred
             .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+            .firstOrNull { !it.isLoopbackAddress && it is Inet4Address && it.isSiteLocalAddress }
             ?.hostAddress ?: "127.0.0.1"
     } catch (e: Exception) {
         "127.0.0.1"
