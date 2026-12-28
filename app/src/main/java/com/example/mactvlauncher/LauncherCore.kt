@@ -15,10 +15,12 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -28,10 +30,18 @@ import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 
+const val FOLDER_PREFIX = "folder:"
+
 data class AppItem(
     val name: String,
     val packageName: String,
     val icon: Bitmap
+)
+
+data class DockFolder(
+    val id: String,
+    val name: String,
+    val packages: List<String>
 )
 
 data class WeatherData(
@@ -50,6 +60,7 @@ data class TvSourceItem(
 
 data class LauncherConfig(
     val dockPackages: List<String>,
+    val folders: List<DockFolder>,
     val allAppsOrder: List<String>,
     val hiddenPackages: List<String>,
     val city: String,
@@ -81,8 +92,11 @@ class LauncherPrefs(private val context: Context) {
         val hiddenRaw = prefs.getString("hidden", "") ?: ""
         val hiddenList = if (hiddenRaw.isBlank()) emptyList() else hiddenRaw.split(",").filter { it.isNotBlank() }
 
+        val folders = parseFolders(prefs.getString("folders_json", "[]") ?: "[]")
+
         return LauncherConfig(
             dockPackages = dockList,
+            folders = folders,
             allAppsOrder = orderList,
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
@@ -100,6 +114,51 @@ class LauncherPrefs(private val context: Context) {
             maxDockApps = prefs.getInt("max_dock", 7).coerceIn(3, 10),
             wallpaperVersion = prefs.getLong("wp_ver", 0L)
         )
+    }
+
+    private fun parseFolders(raw: String): List<DockFolder> {
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<DockFolder>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val pkgsArr = obj.optJSONArray("packages") ?: JSONArray()
+                val pkgs = mutableListOf<String>()
+                for (j in 0 until pkgsArr.length()) {
+                    val p = pkgsArr.optString(j)
+                    if (p.isNotBlank()) pkgs.add(p)
+                }
+                result.add(
+                    DockFolder(
+                        id = obj.optString("id", "f_$i"),
+                        name = obj.optString("name", "Папка"),
+                        packages = pkgs.distinct()
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun serializeFolders(folders: List<DockFolder>): String {
+        val arr = JSONArray()
+        folders.forEach { f ->
+            val obj = JSONObject().apply {
+                put("id", f.id)
+                put("name", f.name)
+                val pArr = JSONArray()
+                f.packages.distinct().forEach { pArr.put(it) }
+                put("packages", pArr)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun saveFolders(folders: List<DockFolder>) {
+        prefs.edit().putString("folders_json", serializeFolders(folders)).apply()
     }
 
     fun saveDock(packages: List<String>) {
@@ -182,6 +241,7 @@ class LauncherPrefs(private val context: Context) {
         val c = load()
         return JSONObject().apply {
             put("dock", c.dockPackages.joinToString(","))
+            put("folders_json", serializeFolders(c.folders))
             put("apps_order", c.allAppsOrder.joinToString(","))
             put("hidden", c.hiddenPackages.joinToString(","))
             put("city", c.city)
@@ -205,6 +265,7 @@ class LauncherPrefs(private val context: Context) {
             val j = JSONObject(jsonStr)
             prefs.edit().apply {
                 if (j.has("dock")) putString("dock", j.optString("dock"))
+                if (j.has("folders_json")) putString("folders_json", j.optString("folders_json", "[]"))
                 if (j.has("apps_order")) putString("apps_order", j.optString("apps_order"))
                 if (j.has("hidden")) putString("hidden", j.optString("hidden"))
                 if (j.has("city")) putString("city", j.optString("city", "Санкт-Петербург"))
@@ -228,6 +289,17 @@ class LauncherPrefs(private val context: Context) {
     }
 }
 
+fun installApkFile(context: Context, apkFile: File) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {}
+}
+
 fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
     return try {
         val url = URL("https://picsum.photos/1920/1080?random=${System.currentTimeMillis()}")
@@ -235,7 +307,7 @@ fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
             instanceFollowRedirects = true
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "MacTvLauncher/2.4")
+            setRequestProperty("User-Agent", "MacTvLauncher/2.5")
         }
         val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) } ?: return false
         val dst = prefs.getWallpaperFile()
@@ -369,7 +441,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/2.4")
+        setRequestProperty("User-Agent", "MacTvLauncher/2.5")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
