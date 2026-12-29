@@ -7,7 +7,56 @@ import android.media.AudioManager
 import android.view.KeyEvent
 import fi.iki.elonen.NanoHTTPD
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+
+object WebServerManager {
+    private var server: WebConfigServer? = null
+    @Volatile var cachedApps: List<AppItem> = emptyList()
+    @Volatile var onConfigUpdatedCallback: (() -> Unit)? = null
+    @Volatile var onInstallApkCallback: ((File) -> Unit)? = null
+
+    @Synchronized
+    fun start(context: Context): String {
+        val appCtx = context.applicationContext
+        if (server != null) {
+            return "🟢 Сервер активен (24/7 в фоне)"
+        }
+        val prefs = LauncherPrefs(appCtx)
+        val srv = WebConfigServer(
+            context = appCtx,
+            prefs = prefs,
+            allAppsProvider = {
+                if (cachedApps.isEmpty()) {
+                    cachedApps = loadInstalledApps(appCtx)
+                }
+                cachedApps
+            },
+            onConfigUpdated = { onConfigUpdatedCallback?.invoke() },
+            onInstallApk = { file ->
+                val cb = onInstallApkCallback
+                if (cb != null) cb(file) else installApkFile(appCtx, file)
+            },
+            port = 8765
+        )
+        return try {
+            srv.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            server = srv
+            if (prefs.load().alwaysOnServer) "🟢 Всегда активен (один Wi-Fi)" else "🟢 Открывай с телефона (один Wi-Fi)"
+        } catch (e: Exception) {
+            "🔴 Ошибка порта: ${e.message}"
+        }
+    }
+
+    @Synchronized
+    fun stopIfNotAlwaysOn(context: Context) {
+        val prefs = LauncherPrefs(context.applicationContext)
+        if (!prefs.load().alwaysOnServer) {
+            server?.stop()
+            server = null
+        }
+    }
+}
 
 class WebConfigServer(
     private val context: Context,
@@ -19,11 +68,23 @@ class WebConfigServer(
 ) : NanoHTTPD("0.0.0.0", port) {
 
     override fun serve(session: IHTTPSession): Response {
-        if (session.method == Method.GET && session.uri == "/backup") {
-            val json = prefs.exportBackupJson()
-            val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
-            resp.addHeader("Content-Disposition", "attachment; filename=\"mactv-backup.json\"")
-            return resp
+        if (session.method == Method.GET) {
+            if (session.uri == "/backup") {
+                val json = prefs.exportBackupJson()
+                val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+                resp.addHeader("Content-Disposition", "attachment; filename=\"mactv-backup.json\"")
+                return resp
+            }
+            if (session.uri == "/custom-wp") {
+                val name = session.parameters["name"]?.firstOrNull().orEmpty()
+                if (name.isNotBlank() && !name.contains("/") && !name.contains("..")) {
+                    val file = File(prefs.getCustomWallpapersDir(), name)
+                    if (file.exists()) {
+                        return newChunkedResponse(Response.Status.OK, "image/jpeg", FileInputStream(file))
+                    }
+                }
+                return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
+            }
         }
 
         if (session.method == Method.POST) {
@@ -49,6 +110,14 @@ class WebConfigServer(
                     "back" -> MacTvRemoteService.instance?.pressBack()
                     "home" -> MacTvRemoteService.instance?.pressHome()
                     "launch" -> if (value.isNotBlank()) launchApp(context, value)
+                }
+                return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
+            }
+
+            if (session.uri == "/set-interval") {
+                params["minutes"]?.firstOrNull()?.toIntOrNull()?.let {
+                    prefs.saveWallpaperIntervalMin(it)
+                    onConfigUpdated()
                 }
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
             }
@@ -193,10 +262,20 @@ class WebConfigServer(
         val isRandomMode = cfg.wallpaperMode == WP_MODE_INTERNET_RANDOM || cfg.wallpaperMode == WP_MODE_CUSTOM_RANDOM
         val remoteReady = MacTvRemoteService.instance != null
 
-        val remoteStatusHtml = if (remoteReady) {
-            """<div class="mode-pill" style="color:#30d158;">🟢 Пульт полностью активен</div>"""
+        val remoteBadge = if (remoteReady) {
+            """<span class="status-pill ok">● Пульт активен</span>"""
         } else {
-            """<div class="mode-pill" style="color:#ffd60a;">🟡 Включи «MacTV Пульт» в Спец. возможностях ТВ (для Назад и Домой)</div>"""
+            """<span class="status-pill warn">● Включи Спец. возможности</span>"""
+        }
+
+        val quickLaunchHtml = buildString {
+            val dockAppItems = cfg.dockPackages
+                .filterNot { it.startsWith(FOLDER_PREFIX) }
+                .mapNotNull { pkg -> apps.find { it.packageName == pkg } }
+            val listToShow = if (dockAppItems.isNotEmpty()) dockAppItems else apps.take(6)
+            listToShow.forEach { app ->
+                append("""<button type="button" class="q-tile" onclick="sendRemote('launch','${escapeJs(app.packageName)}')"><span>${escapeJs(app.name)}</span><span class="q-play">▶</span></button>""")
+            }
         }
 
         val allAppsJs = buildList {
@@ -208,9 +287,7 @@ class WebConfigServer(
             }
         }.joinToString(",")
 
-        val dockJs = cfg.dockPackages.joinToString(",") { pkg ->
-            """"${escapeJs(pkg)}""""
-        }
+        val dockJs = cfg.dockPackages.joinToString(",") { pkg -> """"${escapeJs(pkg)}"""" }
 
         val autoLaunchOptions = buildString {
             append("""<option value="">Выключен (обычный старт)</option>""")
@@ -225,55 +302,52 @@ class WebConfigServer(
             """<option value="$min" $sel>${formatWallpaperInterval(min)}</option>"""
         }
 
-        val wpModeLabel = when (cfg.wallpaperMode) {
-            WP_MODE_INTERNET_RANDOM -> "🌐 Случайные из интернета"
-            WP_MODE_CUSTOM_RANDOM -> "🖼 Свои случайные (${customList.size}/10)"
-            WP_MODE_SINGLE -> "🖼 Своя картинка"
-            else -> "🌈 Встроенный градиент"
+        val quickChips = listOf(15 to "15 мин", 30 to "30 мин", 60 to "1 час", 360 to "6 часов").joinToString("") { (m, label) ->
+            val active = if (cfg.wallpaperIntervalMin == m) "active" else ""
+            """<button type="button" class="chip $active" onclick="setIntervalQuick($m, this)">$label</button>"""
         }
 
-        val customWpListHtml = if (customList.isEmpty()) {
-            """<div style="color:#888;font-size:13px;margin-bottom:10px;">Пока не загружено ни одной картинки (макс. 10)</div>"""
-        } else {
-            customList.mapIndexed { i, file ->
-                """
-                <div class="app-item" style="margin-bottom:6px;">
-                    <span>🖼 Обои #${i + 1}</span>
-                    <form action="/delete-custom-random" method="POST" style="margin:0;">
+        val wpModeLabel = when (cfg.wallpaperMode) {
+            WP_MODE_INTERNET_RANDOM -> "🌐 Из интернета"
+            WP_MODE_CUSTOM_RANDOM -> "🖼 Свои случайные"
+            WP_MODE_SINGLE -> "🖼 Одна картинка"
+            else -> "🌈 Градиент"
+        }
+
+        val customGridHtml = buildString {
+            customList.forEach { file ->
+                append("""
+                <div class="wp-thumb">
+                    <img src="/custom-wp?name=${escapeJs(file.name)}" loading="lazy" alt="Обои">
+                    <form action="/delete-custom-random" method="POST" class="wp-del-form">
                         <input type="hidden" name="fileName" value="${escapeJs(file.name)}">
-                        <button type="submit" class="mini-btn del">Удалить</button>
+                        <button type="submit" class="wp-del-btn">✕</button>
                     </form>
                 </div>
-                """.trimIndent()
-            }.joinToString("")
-        }
-
-        val uploadCustomRandomForm = if (customList.size < 10) {
-            """
-            <form action="/upload-custom-random" method="POST" enctype="multipart/form-data">
-                <label class="file-box">
-                    <input type="file" name="customWallpaper" accept="image/*" required style="width:100%;color:#fff;">
+                """.trimIndent())
+            }
+            if (customList.size < 10) {
+                append("""
+                <label class="wp-add-slot">
+                    <span>＋<br>Добавить</span>
+                    <form id="customWpForm" action="/upload-custom-random" method="POST" enctype="multipart/form-data" style="display:none;">
+                        <input type="file" name="customWallpaper" accept="image/*" onchange="document.getElementById('customWpForm').submit()">
+                    </form>
                 </label>
-                <button class="btn secondary" type="submit">➕ Добавить в коллекцию (${customList.size}/10)</button>
-            </form>
-            """.trimIndent()
-        } else {
-            """<div style="color:#30d158;font-size:13px;margin-bottom:10px;">✅ Загружен максимум (10 из 10)</div>"""
+                """.trimIndent())
+            }
         }
 
         val useCustomRandomBtn = if (customList.isNotEmpty()) {
-            """
-            <form action="/use-custom-random" method="POST" style="margin-top:10px;">
-                <button class="btn purple" type="submit">🔀 Включить свои случайные обои</button>
-            </form>
-            """.trimIndent()
+            """<form action="/use-custom-random" method="POST" style="margin-top:12px;"><button class="btn purple" type="submit">🔀 Включить свои случайные (${customList.size}/10)</button></form>"""
         } else ""
 
-        val intervalCardSection = if (isRandomMode) {
+        val intervalCardHtml = if (isRandomMode) {
             """
-            <div style="margin-top:14px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">
-                <p class="card-title" style="margin-bottom:8px;">⏱ Интервал автосмены обоев</p>
-                <select name="wallpaperIntervalMin">$intervalOptions</select>
+            <div class="card">
+                <p class="card-title">⏱ Интервал автосмены обоев</p>
+                <select id="intervalSelect" onchange="setIntervalQuick(this.value, null)">$intervalOptions</select>
+                <div class="chips-row">$quickChips</div>
             </div>
             """.trimIndent()
         } else ""
@@ -283,15 +357,15 @@ class WebConfigServer(
         }
 
         val existingFoldersHtml = if (cfg.folders.isEmpty()) {
-            """<div style="color:#888;font-size:14px;margin-bottom:12px;">Папок пока нет — создай ниже</div>"""
+            """<div class="muted" style="margin-bottom:12px;">Папок пока нет — создай ниже</div>"""
         } else {
             cfg.folders.joinToString("") { f ->
                 """
                 <div class="app-item" style="margin-bottom:8px;">
-                    <span>📁 ${escapeJs(f.name)} (${f.packages.size} шт.)</span>
+                    <span>📁 ${escapeJs(f.name)} <span class="muted">(${f.packages.size})</span></span>
                     <form action="/delete-folder" method="POST" style="margin:0;">
                         <input type="hidden" name="folderId" value="${escapeJs(f.id)}">
-                        <button type="submit" class="mini-btn del">Удалить</button>
+                        <button type="submit" class="mini-btn del">✕</button>
                     </form>
                 </div>
                 """.trimIndent()
@@ -310,24 +384,14 @@ class WebConfigServer(
         }.joinToString("")
 
         val hiddenBtn = if (cfg.hiddenPackages.isNotEmpty()) {
-            """
-            <form action="/unhide-all" method="POST" style="margin-top:10px;">
-                <button class="btn secondary" type="submit">👁 Вернуть скрытые приложения (${cfg.hiddenPackages.size})</button>
-            </form>
-            """.trimIndent()
+            """<form action="/unhide-all" method="POST" style="margin-top:10px;"><button class="btn secondary" type="submit">👁 Вернуть скрытые (${cfg.hiddenPackages.size})</button></form>"""
         } else ""
 
         val resetWpBtn = if (cfg.wallpaperMode != WP_MODE_THEME) {
-            """
-            <form action="/reset-wallpaper" method="POST" style="margin-top:10px;">
-                <button class="btn danger" type="submit">🗑 Сбросить на встроенный градиент</button>
-            </form>
-            """.trimIndent()
+            """<form action="/reset-wallpaper" method="POST" style="margin-top:10px;"><button class="btn danger" type="submit">🗑 Сбросить на градиент</button></form>"""
         } else ""
 
-        val toastHtml = if (showToast) {
-            """<div id="toast" class="toast">✅ Готово и применено на ТВ</div>"""
-        } else ""
+        val toastHtml = if (showToast) """<div id="toast" class="toast">✅ Применено на ТВ</div>""" else ""
 
         return """
         <!DOCTYPE html>
@@ -340,217 +404,283 @@ class WebConfigServer(
                 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
                 body {
                     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Roboto, sans-serif;
-                    background: #0b0b10; color: #f5f5f7; margin: 0; padding: 18px 16px 100px;
+                    background: #0b0b10; color: #f5f5f7; margin: 0; padding: 14px 14px 140px;
                 }
-                .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
-                .header h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.5px; }
-                .badge { background: rgba(10, 132, 255, 0.2); color: #64b5f6; padding: 5px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
-                .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
-                .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 14px; font-weight: 600; }
-                .mode-pill { display: inline-block; background: #232330; color: #8ab4f8; padding: 6px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
+                .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; padding: 0 2px; }
+                .topbar h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.4px; }
+                .topbar-sub { font-size: 12px; color: #8e8e93; margin-top: 2px; }
+                .status-pill { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 20px; }
+                .status-pill.ok { background: rgba(48, 209, 88, 0.16); color: #30d158; }
+                .status-pill.warn { background: rgba(255, 214, 10, 0.16); color: #ffd60a; }
+                .muted { color: #8e8e93; font-size: 13px; }
+
+                .tab-pane { display: none; }
+                .tab-pane.active { display: block; }
+
+                .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 16px; margin-bottom: 14px; }
+                .card-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 12px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+
                 .remote-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-                .r-btn { background: #262636; color: #fff; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; padding: 16px 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+                .r-btn { background: #232332; color: #fff; border: 1px solid rgba(255,255,255,0.07); border-radius: 16px; padding: 18px 8px; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+                .r-btn .ic { font-size: 22px; }
                 .r-btn:active { background: #0a84ff; transform: scale(0.96); }
-                input[type="text"], select {
-                    width: 100%; padding: 13px 14px; border-radius: 12px;
-                    border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff;
-                    font-size: 16px; outline: none; margin-bottom: 14px;
-                }
-                input[type="text"]:focus, select:focus { border-color: #0a84ff; }
-                .slider-block { margin-bottom: 16px; }
-                .slider-head { display: flex; justify-content: space-between; font-size: 15px; margin-bottom: 8px; }
+
+                .quick-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+                .q-tile { background: #232332; color: #fff; border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; padding: 13px 14px; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: space-between; text-align: left; }
+                .q-tile:active { background: #0a84ff; }
+                .q-play { color: #30d158; font-size: 12px; margin-left: 8px; }
+
+                .wp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+                .wp-thumb { position: relative; aspect-ratio: 16/10; border-radius: 12px; overflow: hidden; background: #232330; border: 1px solid rgba(255,255,255,0.1); }
+                .wp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+                .wp-del-form { position: absolute; top: 4px; right: 4px; margin: 0; }
+                .wp-del-btn { background: rgba(0,0,0,0.72); color: #fff; border: none; border-radius: 50%; width: 22px; height: 22px; font-size: 12px; cursor: pointer; line-height: 22px; padding: 0; }
+                .wp-add-slot { aspect-ratio: 16/10; border-radius: 12px; border: 1.5px dashed rgba(255,255,255,0.22); background: #1e1e2b; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; color: #8ab4f8; font-weight: 600; cursor: pointer; }
+
+                .chips-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+                .chip { background: #232330; color: #ccc; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 9px 4px; font-size: 12px; font-weight: 600; cursor: pointer; }
+                .chip.active { background: #0a84ff; color: #fff; border-color: #0a84ff; }
+
+                input[type="text"], select { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff; font-size: 15px; outline: none; margin-bottom: 10px; }
+                .slider-block { margin-bottom: 14px; }
+                .slider-head { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 6px; }
                 .slider-val { color: #0a84ff; font-weight: 600; }
-                input[type="range"] { width: 100%; accent-color: #0a84ff; height: 6px; }
-                .row-toggle { display: flex; align-items: center; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 16px; }
+                input[type="range"] { width: 100%; accent-color: #0a84ff; }
+                .row-toggle { display: flex; align-items: center; justify-content: space-between; padding: 11px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 15px; }
                 .row-toggle:last-child { border-bottom: none; padding-bottom: 0; }
-                .switch { position: relative; width: 50px; height: 28px; flex-shrink: 0; }
+                .switch { position: relative; width: 48px; height: 26px; flex-shrink: 0; }
                 .switch input { opacity: 0; width: 0; height: 0; }
-                .slider-sw { position: absolute; cursor: pointer; inset: 0; background: #333344; border-radius: 28px; transition: .2s; }
-                .slider-sw:before { position: absolute; content: ""; height: 22px; width: 22px; left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: .2s; }
+                .slider-sw { position: absolute; cursor: pointer; inset: 0; background: #333344; border-radius: 26px; transition: .2s; }
+                .slider-sw:before { position: absolute; content: ""; height: 20px; width: 20px; left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: .2s; }
                 .switch input:checked + .slider-sw { background: #30d158; }
                 .switch input:checked + .slider-sw:before { transform: translateX(22px); }
 
-                .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 12px; }
-                .swatch { height: 56px; border-radius: 12px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6px; font-size: 11px; font-weight: 600; border: 2px solid transparent; cursor: pointer; }
+                .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }
+                .swatch { height: 50px; border-radius: 10px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 5px; font-size: 10px; font-weight: 600; border: 2px solid transparent; cursor: pointer; }
                 .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px #0a84ff; }
 
-                .file-box { display: block; background: #232330; border: 1px dashed rgba(255,255,255,0.2); border-radius: 14px; padding: 14px; text-align: center; margin-bottom: 10px; font-size: 14px; color: #ccc; }
-                .dock-list, .all-apps-list { display: flex; flex-direction: column; gap: 8px; }
-                .all-apps-list, .chk-box { max-height: 220px; overflow-y: auto; margin-top: 10px; }
-                .chk-box { background: #1f1f2b; border-radius: 12px; padding: 10px; margin-bottom: 12px; }
-                .chk-row { display: flex; align-items: center; gap: 10px; padding: 7px 4px; font-size: 15px; border-bottom: 1px solid rgba(255,255,255,0.05); }
-                .app-item { display: flex; align-items: center; justify-content: space-between; background: #232330; padding: 10px 12px; border-radius: 12px; font-size: 15px; }
+                .file-box { display: block; background: #232330; border: 1px dashed rgba(255,255,255,0.2); border-radius: 12px; padding: 12px; text-align: center; margin-bottom: 10px; font-size: 13px; color: #ccc; }
+                .dock-list, .all-apps-list { display: flex; flex-direction: column; gap: 7px; }
+                .all-apps-list, .chk-box { max-height: 210px; overflow-y: auto; margin-top: 8px; }
+                .chk-box { background: #1f1f2b; border-radius: 12px; padding: 8px; margin-bottom: 10px; }
+                .chk-row { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+                .app-item { display: flex; align-items: center; justify-content: space-between; background: #232330; padding: 9px 12px; border-radius: 12px; font-size: 14px; }
                 .app-actions { display: flex; gap: 6px; }
-                .mini-btn { background: #323244; color: #fff; border: none; border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600; cursor: pointer; }
+                .mini-btn { background: #323244; color: #fff; border: none; border-radius: 8px; padding: 6px 9px; font-size: 13px; font-weight: 600; cursor: pointer; }
                 .mini-btn.add { background: #0a84ff; }
-                .mini-btn.play { background: #30d158; color: #000; }
                 .mini-btn.del { background: rgba(255, 69, 58, 0.25); color: #ff6961; }
 
-                .btn { display: block; text-align: center; text-decoration: none; width: 100%; padding: 15px; border: none; border-radius: 14px; background: #0a84ff; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
+                .btn { display: block; text-align: center; text-decoration: none; width: 100%; padding: 13px; border: none; border-radius: 13px; background: #0a84ff; color: #fff; font-size: 15px; font-weight: 700; cursor: pointer; }
                 .btn.secondary { background: #2c2c3a; }
                 .btn.green { background: #30d158; color: #000; }
-                .btn.purple { background: #5e5ce6; margin-top: 10px; }
+                .btn.purple { background: linear-gradient(90deg, #0a84ff, #8a2be2); }
                 .btn.danger { background: rgba(255, 69, 58, 0.2); color: #ff6961; }
 
-                .save-bar { position: fixed; bottom: 0; left: 0; right: 0; padding: 14px 16px 22px; background: rgba(11, 11, 16, 0.92); backdrop-filter: blur(12px); border-top: 1px solid rgba(255,255,255,0.08); }
-                .toast { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); background: #30d158; color: #000; padding: 10px 18px; border-radius: 20px; font-weight: 700; font-size: 14px; z-index: 99; }
+                .save-float { display: none; position: fixed; bottom: 72px; left: 14px; right: 14px; z-index: 40; }
+                .save-float.visible { display: block; }
+                .save-float .btn { box-shadow: 0 8px 24px rgba(10,132,255,0.4); }
+
+                .tabbar {
+                    position: fixed; bottom: 0; left: 0; right: 0; height: 64px;
+                    background: rgba(16, 16, 24, 0.94); backdrop-filter: blur(16px);
+                    border-top: 1px solid rgba(255,255,255,0.1);
+                    display: grid; grid-template-columns: repeat(4, 1fr); z-index: 50;
+                }
+                .tab-btn { background: none; border: none; color: #8e8e93; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; font-weight: 600; cursor: pointer; }
+                .tab-btn .t-ic { font-size: 20px; }
+                .tab-btn.active { color: #0a84ff; }
+
+                .toast { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: #30d158; color: #000; padding: 9px 18px; border-radius: 20px; font-weight: 700; font-size: 13px; z-index: 99; }
             </style>
         </head>
         <body>
             $toastHtml
-            <div class="header">
-                <h1>MacTV Control</h1>
-                <span class="badge">v2.7 Online</span>
+            <div class="topbar">
+                <div>
+                    <h1>MacTV Control</h1>
+                    <div class="topbar-sub">v2.8 • $wpModeLabel</div>
+                </div>
+                $remoteBadge
             </div>
 
-            <div class="card">
-                <p class="card-title">🎮 Пульт ТВ</p>
-                $remoteStatusHtml
-                <div class="remote-grid">
-                    <button type="button" class="r-btn" onclick="sendRemote('back')">⬅️ Назад</button>
-                    <button type="button" class="r-btn" onclick="sendRemote('home')">🏠 Домой</button>
-                    <button type="button" class="r-btn" onclick="sendRemote('play_pause')">⏯ Пауза</button>
-                    <button type="button" class="r-btn" onclick="sendRemote('vol_down')">🔉 Тише</button>
-                    <button type="button" class="r-btn" onclick="sendRemote('mute')">🔇 Звук</button>
-                    <button type="button" class="r-btn" onclick="sendRemote('vol_up')">🔊 Громче</button>
+            <!-- ВКЛАДКА 1: ПУЛЬТ -->
+            <div id="tab-remote" class="tab-pane">
+                <div class="card">
+                    <p class="card-title">🎮 Пульт управления ТВ</p>
+                    <div class="remote-grid">
+                        <button type="button" class="r-btn" onclick="sendRemote('back')"><span class="ic">⬅️</span>Назад</button>
+                        <button type="button" class="r-btn" onclick="sendRemote('home')"><span class="ic">🏠</span>Домой</button>
+                        <button type="button" class="r-btn" onclick="sendRemote('play_pause')"><span class="ic">⏯</span>Пауза</button>
+                        <button type="button" class="r-btn" onclick="sendRemote('vol_down')"><span class="ic">🔉</span>Тише</button>
+                        <button type="button" class="r-btn" onclick="sendRemote('mute')"><span class="ic">🔇</span>Звук</button>
+                        <button type="button" class="r-btn" onclick="sendRemote('vol_up')"><span class="ic">🔊</span>Громче</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <p class="card-title">⚡ Быстрый запуск на ТВ</p>
+                    <div class="quick-grid">$quickLaunchHtml</div>
                 </div>
             </div>
 
-            <div class="card">
-                <p class="card-title">📦 Установить APK на телевизор</p>
-                <form action="/install-apk" method="POST" enctype="multipart/form-data">
-                    <label class="file-box">
-                        <input type="file" name="apk" accept=".apk,application/vnd.android.package-archive" required style="width:100%;color:#fff;">
-                    </label>
-                    <button class="btn green" type="submit">📲 Отправить и установить APK</button>
-                </form>
+            <!-- ВКЛАДКА 2: ОБОИ -->
+            <div id="tab-wallpapers" class="tab-pane">
+                <div class="card">
+                    <p class="card-title">🌐 Случайные обои из сети</p>
+                    <form action="/random-wallpaper" method="POST">
+                        <button class="btn purple" type="submit">🎲 Загрузить случайные HD-обои</button>
+                    </form>
+                </div>
+
+                <div class="card">
+                    <p class="card-title"><span>🖼 Свои случайные обои</span><span>${customList.size} из 10</span></p>
+                    <div class="wp-grid">$customGridHtml</div>
+                    $useCustomRandomBtn
+                </div>
+
+                $intervalCardHtml
+
+                <div class="card">
+                    <p class="card-title">🖼 Одна постоянная картинка</p>
+                    <form action="/wallpaper" method="POST" enctype="multipart/form-data">
+                        <label class="file-box">
+                            <input type="file" name="wallpaper" accept="image/*" required style="width:100%;color:#fff;">
+                        </label>
+                        <button class="btn secondary" type="submit">Поставить одну картинку</button>
+                    </form>
+                    $resetWpBtn
+                </div>
             </div>
 
-            <div class="card">
-                <p class="card-title">🖼 Обои на телевизоре</p>
-                <div class="mode-pill">Сейчас: $wpModeLabel</div>
-
-                <form action="/random-wallpaper" method="POST" style="margin-bottom:14px;">
-                    <button class="btn purple" style="margin-top:0;" type="submit">🎲 Случайные обои из интернета</button>
-                </form>
-
-                <p class="card-title" style="margin-top:14px;">📁 Свои случайные обои (${customList.size} из 10)</p>
-                $customWpListHtml
-                $uploadCustomRandomForm
-                $useCustomRandomBtn
-
-                <p class="card-title" style="margin-top:18px;">🖼 Одна постоянная картинка</p>
-                <form action="/wallpaper" method="POST" enctype="multipart/form-data">
-                    <label class="file-box">
-                        <input type="file" name="wallpaper" accept="image/*" required style="width:100%;color:#fff;">
-                    </label>
-                    <button class="btn" type="submit">Поставить одну картинку</button>
-                </form>
-                $resetWpBtn
-            </div>
-
-            <div class="card">
-                <p class="card-title">📁 Папки в доке</p>
-                $existingFoldersHtml
-                <form action="/create-folder" method="POST">
-                    <input type="text" name="folderName" placeholder="Название новой папки (напр. Кино)" required>
-                    <div class="chk-box">$folderAppCheckboxes</div>
-                    <button class="btn secondary" type="submit">➕ Создать папку и добавить в док</button>
-                </form>
-            </div>
-
+            <!-- ОБЩАЯ ФОРМА ДЛЯ ВКЛАДОК ДОК И СИСТЕМА -->
             <form id="mainForm" action="/save" method="POST">
                 <input type="hidden" name="themeIndex" id="themeIndex" value="${cfg.themeIndex}">
                 <input type="hidden" name="dockOrder" id="dockOrder" value="">
+                <input type="hidden" name="wallpaperIntervalMin" id="hiddenInterval" value="${cfg.wallpaperIntervalMin}">
 
-                <div class="card">
-                    <p class="card-title">🎨 Стиль и Док</p>
-                    <div class="swatches">$themeSwatches</div>
-
-                    <div class="slider-block">
-                        <div class="slider-head"><span>Размер иконок</span><span class="slider-val" id="szVal">${cfg.iconSizeDp} px</span></div>
-                        <input type="range" name="iconSize" min="40" max="96" step="4" value="${cfg.iconSizeDp}" oninput="document.getElementById('szVal').innerText=this.value+' px'">
+                <!-- ВКЛАДКА 3: ДОК -->
+                <div id="tab-dock" class="tab-pane">
+                    <div class="card">
+                        <p class="card-title">🚀 Порядок иконок в доке</p>
+                        <div id="dockList" class="dock-list"></div>
                     </div>
 
-                    <div class="slider-block">
-                        <div class="slider-head"><span>Макс. иконок в доке</span><span class="slider-val" id="cntVal">${cfg.maxDockApps}</span></div>
-                        <input type="range" name="maxDock" min="3" max="10" step="1" value="${cfg.maxDockApps}" oninput="document.getElementById('cntVal').innerText=this.value">
+                    <div class="card">
+                        <p class="card-title">➕ Добавить в док</p>
+                        <input type="text" id="appSearch" placeholder="Поиск приложения или папки..." oninput="renderApps()">
+                        <div id="allAppsList" class="all-apps-list"></div>
+                    </div>
+                </div>
+
+                <!-- ВКЛАДКА 4: СИСТЕМА (часть настроек внутри формы) -->
+                <div id="tab-system" class="tab-pane">
+                    <div class="card">
+                        <p class="card-title">🎨 Внешний вид</p>
+                        <div class="swatches">$themeSwatches</div>
+
+                        <div class="slider-block">
+                            <div class="slider-head"><span>Размер иконок</span><span class="slider-val" id="szVal">${cfg.iconSizeDp} px</span></div>
+                            <input type="range" name="iconSize" min="40" max="96" step="4" value="${cfg.iconSizeDp}" oninput="document.getElementById('szVal').innerText=this.value+' px'">
+                        </div>
+                        <div class="slider-block">
+                            <div class="slider-head"><span>Макс. иконок в доке</span><span class="slider-val" id="cntVal">${cfg.maxDockApps}</span></div>
+                            <input type="range" name="maxDock" min="3" max="10" step="1" value="${cfg.maxDockApps}" oninput="document.getElementById('cntVal').innerText=this.value">
+                        </div>
+                        <div class="slider-block" style="margin-bottom:4px;">
+                            <div class="slider-head"><span>Прозрачность панелей</span><span class="slider-val" id="alVal">$alphaPct%</span></div>
+                            <input type="range" name="dockAlpha" min="15" max="95" step="5" value="$alphaPct" oninput="document.getElementById('alVal').innerText=this.value+'%'">
+                        </div>
+                        <label class="row-toggle">
+                            <span>Подписи под иконками</span>
+                            <span class="switch"><input type="checkbox" name="showDockLabels" ${if (cfg.showDockLabels) "checked" else ""}><span class="slider-sw"></span></span>
+                        </label>
                     </div>
 
-                    <div class="slider-block" style="margin-bottom:6px;">
-                        <div class="slider-head"><span>Прозрачность панелей</span><span class="slider-val" id="alVal">$alphaPct%</span></div>
-                        <input type="range" name="dockAlpha" min="15" max="95" step="5" value="$alphaPct" oninput="document.getElementById('alVal').innerText=this.value+'%'">
+                    <div class="card">
+                        <p class="card-title">🧩 Виджеты и Система</p>
+                        <input type="text" name="city" value="${escapeJs(cfg.city)}" placeholder="Город для погоды">
+                        <label class="row-toggle"><span>🌤 Погода</span><span class="switch"><input type="checkbox" name="showWeather" ${if (cfg.showWeather) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>🕒 Часы и дата</span><span class="switch"><input type="checkbox" name="showClock" ${if (cfg.showClock) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>⏱ Секунды</span><span class="switch"><input type="checkbox" name="showSeconds" ${if (cfg.showSeconds) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>⚡ Виджет ОЗУ и Wi-Fi</span><span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>🌐 Веб-сервер всегда (24/7)</span><span class="switch"><input type="checkbox" name="alwaysOnServer" ${if (cfg.alwaysOnServer) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>🚀 Режим «Ракета»</span><span class="switch"><input type="checkbox" name="fastMode" ${if (cfg.fastMode) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <p class="card-title" style="margin-top:14px;">⚡ Автозапуск при старте</p>
+                        <select name="autoLaunchPackage">$autoLaunchOptions</select>
                     </div>
-
-                    <label class="row-toggle">
-                        <span>Подписи под иконками</span>
-                        <span class="switch"><input type="checkbox" name="showDockLabels" ${if (cfg.showDockLabels) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-
-                    $intervalCardSection
                 </div>
 
-                <div class="card">
-                    <p class="card-title">🧩 Виджеты и Система</p>
-                    <input type="text" name="city" value="${escapeJs(cfg.city)}" placeholder="Город для погоды">
-
-                    <label class="row-toggle">
-                        <span>🌤 Погода</span>
-                        <span class="switch"><input type="checkbox" name="showWeather" ${if (cfg.showWeather) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-                    <label class="row-toggle">
-                        <span>🕒 Часы и дата</span>
-                        <span class="switch"><input type="checkbox" name="showClock" ${if (cfg.showClock) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-                    <label class="row-toggle">
-                        <span>⏱ Секунды на часах</span>
-                        <span class="switch"><input type="checkbox" name="showSeconds" ${if (cfg.showSeconds) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-                    <label class="row-toggle">
-                        <span>⚡ Виджет ОЗУ и Wi-Fi</span>
-                        <span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-                    <label class="row-toggle">
-                        <span>🌐 Веб-сервер всегда включён</span>
-                        <span class="switch"><input type="checkbox" name="alwaysOnServer" ${if (cfg.alwaysOnServer) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-                    <label class="row-toggle">
-                        <span>🚀 Режим «Ракета» (без анимаций)</span>
-                        <span class="switch"><input type="checkbox" name="fastMode" ${if (cfg.fastMode) "checked" else ""}><span class="slider-sw"></span></span>
-                    </label>
-
-                    <p class="card-title" style="margin-top:16px;">⚡ Автозапуск при старте (доп. настройка)</p>
-                    <select name="autoLaunchPackage">$autoLaunchOptions</select>
-                </div>
-
-                <div class="card">
-                    <p class="card-title">🚀 Порядок иконок в доке</p>
-                    <div id="dockList" class="dock-list"></div>
-                    <p class="card-title" style="margin-top:18px;">➕ Все приложения (запуск / в док)</p>
-                    <input type="text" id="appSearch" placeholder="Поиск приложения или папки..." oninput="renderApps()" style="margin-bottom:8px;">
-                    <div id="allAppsList" class="all-apps-list"></div>
-                </div>
-
-                <div class="save-bar">
+                <div id="saveFloat" class="save-float">
                     <button class="btn" type="submit">💾 Сохранить и применить на ТВ</button>
                 </div>
             </form>
 
-            <div class="card">
-                <p class="card-title">📦 Бэкап настроек</p>
-                <a class="btn secondary" href="/backup" style="margin-bottom:12px;">⬇️ Скачать бэкап (JSON)</a>
-                <form action="/restore" method="POST" enctype="multipart/form-data">
-                    <label class="file-box">
-                        <input type="file" name="backup" accept=".json,application/json" required style="width:100%;color:#fff;">
-                    </label>
-                    <button class="btn secondary" type="submit">⬆️ Восстановить из бэкапа</button>
-                </form>
-                $hiddenBtn
+            <!-- ПАПКИ (отдельно от mainForm, показываем на вкладке Док) -->
+            <div id="tab-dock-extra" class="tab-pane">
+                <div class="card">
+                    <p class="card-title">📁 Папки в доке</p>
+                    $existingFoldersHtml
+                    <form action="/create-folder" method="POST">
+                        <input type="text" name="folderName" placeholder="Название новой папки (напр. Кино)" required>
+                        <div class="chk-box">$folderAppCheckboxes</div>
+                        <button class="btn secondary" type="submit">➕ Создать папку</button>
+                    </form>
+                </div>
             </div>
+
+            <!-- APK И БЭКАП (отдельно от mainForm, показываем на вкладке Система) -->
+            <div id="tab-system-extra" class="tab-pane">
+                <div class="card">
+                    <p class="card-title">📦 Установить APK на ТВ</p>
+                    <form action="/install-apk" method="POST" enctype="multipart/form-data">
+                        <label class="file-box">
+                            <input type="file" name="apk" accept=".apk,application/vnd.android.package-archive" required style="width:100%;color:#fff;">
+                        </label>
+                        <button class="btn green" type="submit">📲 Отправить и установить APK</button>
+                    </form>
+                </div>
+
+                <div class="card">
+                    <p class="card-title">💾 Бэкап настроек</p>
+                    <a class="btn secondary" href="/backup" style="margin-bottom:10px;">⬇️ Скачать бэкап (JSON)</a>
+                    <form action="/restore" method="POST" enctype="multipart/form-data">
+                        <label class="file-box">
+                            <input type="file" name="backup" accept=".json,application/json" required style="width:100%;color:#fff;">
+                        </label>
+                        <button class="btn secondary" type="submit">⬆️ Восстановить из бэкапа</button>
+                    </form>
+                    $hiddenBtn
+                </div>
+            </div>
+
+            <nav class="tabbar">
+                <button type="button" class="tab-btn" data-tab="remote" onclick="switchTab('remote')"><span class="t-ic">🎮</span>Пульт</button>
+                <button type="button" class="tab-btn" data-tab="wallpapers" onclick="switchTab('wallpapers')"><span class="t-ic">🖼</span>Обои</button>
+                <button type="button" class="tab-btn" data-tab="dock" onclick="switchTab('dock')"><span class="t-ic">🚀</span>Док</button>
+                <button type="button" class="tab-btn" data-tab="system" onclick="switchTab('system')"><span class="t-ic">⚙️</span>Система</button>
+            </nav>
 
             <script>
                 var allApps = [$allAppsJs];
                 var dockPkgs = [$dockJs];
+
+                function switchTab(name) {
+                    localStorage.setItem('mactv_tab', name);
+                    var panes = document.querySelectorAll('.tab-pane');
+                    for (var i = 0; i < panes.length; i++) panes[i].classList.remove('active');
+
+                    var mainPane = document.getElementById('tab-' + name);
+                    if (mainPane) mainPane.classList.add('active');
+                    var extraPane = document.getElementById('tab-' + name + '-extra');
+                    if (extraPane) extraPane.classList.add('active');
+
+                    var btns = document.querySelectorAll('.tab-btn');
+                    for (var j = 0; j < btns.length; j++) {
+                        btns[j].classList.toggle('active', btns[j].getAttribute('data-tab') === name);
+                    }
+                    document.getElementById('saveFloat').classList.toggle('visible', name === 'dock' || name === 'system');
+                    window.scrollTo(0, 0);
+                }
 
                 function sendRemote(action, value) {
                     var body = 'action=' + encodeURIComponent(action);
@@ -559,6 +689,22 @@ class WebConfigServer(
                         method: 'POST',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                         body: body
+                    });
+                }
+
+                function setIntervalQuick(min, btnEl) {
+                    document.getElementById('hiddenInterval').value = min;
+                    var sel = document.getElementById('intervalSelect');
+                    if (sel) sel.value = min;
+                    if (btnEl) {
+                        var chips = document.querySelectorAll('.chip');
+                        for (var i = 0; i < chips.length; i++) chips[i].classList.remove('active');
+                        btnEl.classList.add('active');
+                    }
+                    fetch('/set-interval', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: 'minutes=' + encodeURIComponent(min)
                     });
                 }
 
@@ -600,18 +746,15 @@ class WebConfigServer(
 
                 function renderApps() {
                     document.getElementById('dockOrder').value = dockPkgs.join(',');
-
                     var dockHtml = '';
                     if (dockPkgs.length === 0) {
-                        dockHtml = '<div style="color:#888;font-size:14px;">Док пуст — добавь приложения ниже</div>';
+                        dockHtml = '<div class="muted">Док пуст — добавь приложения ниже</div>';
                     }
                     for (var i = 0; i < dockPkgs.length; i++) {
                         var pkg = dockPkgs[i];
-                        var playBtn = pkg.indexOf('folder:') === 0 ? '' : '<button type="button" class="mini-btn play" onclick="sendRemote(\'launch\',\'' + pkg + '\')">▶️</button>';
                         dockHtml += '<div class="app-item">' +
                             '<span>' + (i + 1) + '. ' + findAppName(pkg) + '</span>' +
                             '<div class="app-actions">' +
-                                playBtn +
                                 '<button type="button" class="mini-btn" onclick="moveDock(' + i + ',-1)">↑</button>' +
                                 '<button type="button" class="mini-btn" onclick="moveDock(' + i + ',1)">↓</button>' +
                                 '<button type="button" class="mini-btn del" onclick="removeDock(\'' + pkg + '\')">✕</button>' +
@@ -626,21 +769,18 @@ class WebConfigServer(
                         var a = allApps[j];
                         if (dockPkgs.indexOf(a.pkg) !== -1) continue;
                         if (q && a.name.toLowerCase().indexOf(q) === -1) continue;
-                        var pBtn = a.isFolder ? '' : '<button type="button" class="mini-btn play" onclick="sendRemote(\'launch\',\'' + a.pkg + '\')">▶️</button>';
                         availHtml += '<div class="app-item">' +
                             '<span>' + a.name + '</span>' +
-                            '<div class="app-actions">' +
-                                pBtn +
-                                '<button type="button" class="mini-btn add" onclick="addDock(\'' + a.pkg + '\')">+ В док</button>' +
-                            '</div>' +
+                            '<button type="button" class="mini-btn add" onclick="addDock(\'' + a.pkg + '\')">+ В док</button>' +
                         '</div>';
                     }
                     document.getElementById('allAppsList').innerHTML = availHtml;
                 }
 
                 renderApps();
+                switchTab(localStorage.getItem('mactv_tab') || 'remote');
                 var toast = document.getElementById('toast');
-                if (toast) { setTimeout(function() { toast.style.display = 'none'; }, 2500); }
+                if (toast) { setTimeout(function() { toast.style.display = 'none'; }, 2200); }
             </script>
         </body>
         </html>
