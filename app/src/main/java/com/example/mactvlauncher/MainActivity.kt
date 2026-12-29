@@ -49,7 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -212,6 +211,12 @@ fun MacTvLauncherApp() {
         }
     }
 
+    LaunchedEffect(allApps) {
+        if (allApps.isNotEmpty()) {
+            WebServerManager.cachedApps = allApps
+        }
+    }
+
     LaunchedEffect(config.showSeconds) {
         val timeFmt = SimpleDateFormat(if (config.showSeconds) "HH:mm:ss" else "HH:mm", Locale("ru"))
         val dateFmt = SimpleDateFormat("EE, d MMMM", Locale("ru"))
@@ -260,32 +265,20 @@ fun MacTvLauncherApp() {
 
     val serverShouldRun = showSettings || config.alwaysOnServer
     DisposableEffect(serverShouldRun) {
-        var server: WebConfigServer? = null
-        if (serverShouldRun) {
-            server = WebConfigServer(
-                context = context,
-                prefs = prefs,
-                allAppsProvider = { allApps },
-                onConfigUpdated = {
-                    mainHandler.post { config = prefs.load() }
-                },
-                onInstallApk = { apkFile ->
-                    mainHandler.post { installApkFile(context, apkFile) }
-                },
-                port = 8765
-            )
-            try {
-                server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
-                serverStatus = if (config.alwaysOnServer) {
-                    "🟢 Всегда активен (один Wi-Fi)"
-                } else {
-                    "🟢 Открывай с телефона (один Wi-Fi)"
-                }
-            } catch (e: Exception) {
-                serverStatus = "🔴 Ошибка порта: ${e.message}"
-            }
+        WebServerManager.onConfigUpdatedCallback = {
+            mainHandler.post { config = prefs.load() }
         }
-        onDispose { server?.stop() }
+        WebServerManager.onInstallApkCallback = { apkFile ->
+            mainHandler.post { installApkFile(context, apkFile) }
+        }
+        if (serverShouldRun) {
+            serverStatus = WebServerManager.start(context)
+        } else {
+            WebServerManager.stopIfNotAlwaysOn(context)
+        }
+        onDispose {
+            WebServerManager.stopIfNotAlwaysOn(context)
+        }
     }
 
     BackHandler {
@@ -1274,7 +1267,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.6", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.8", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
