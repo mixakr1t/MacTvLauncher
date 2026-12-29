@@ -4,14 +4,22 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
+import android.widget.Toast
 import fi.iki.elonen.NanoHTTPD
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 
 object WebServerManager {
     private var server: WebConfigServer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var sleepRunnable: Runnable? = null
+
+    @Volatile var sleepTimerEndMs: Long = 0L
     @Volatile var cachedApps: List<AppItem> = emptyList()
     @Volatile var onConfigUpdatedCallback: (() -> Unit)? = null
     @Volatile var onInstallApkCallback: ((File) -> Unit)? = null
@@ -54,6 +62,41 @@ object WebServerManager {
         if (!prefs.load().alwaysOnServer) {
             server?.stop()
             server = null
+        }
+    }
+
+    fun setSleepTimer(context: Context, minutes: Int) {
+        val appCtx = context.applicationContext
+        sleepRunnable?.let { mainHandler.removeCallbacks(it) }
+        sleepRunnable = null
+        if (minutes <= 0) {
+            sleepTimerEndMs = 0L
+            showTvNotification(appCtx, "😴 Таймер сна отключён")
+            return
+        }
+        sleepTimerEndMs = System.currentTimeMillis() + minutes * 60_000L
+        val r = Runnable {
+            sleepTimerEndMs = 0L
+            val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            MacTvRemoteService.instance?.pressHome()
+            Toast.makeText(appCtx, "😴 Таймер сна сработал", Toast.LENGTH_LONG).show()
+        }
+        sleepRunnable = r
+        mainHandler.postDelayed(r, minutes * 60_000L)
+        showTvNotification(appCtx, "😴 Таймер сна: $minutes мин")
+    }
+
+    fun getRemainingSleepMinutes(): Int {
+        val diff = sleepTimerEndMs - System.currentTimeMillis()
+        if (diff <= 0) return 0
+        return ((diff + 59_999L) / 60_000L).toInt()
+    }
+
+    fun showTvNotification(context: Context, text: String) {
+        mainHandler.post {
+            Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
         }
     }
 }
@@ -110,6 +153,8 @@ class WebConfigServer(
                     "back" -> MacTvRemoteService.instance?.pressBack()
                     "home" -> MacTvRemoteService.instance?.pressHome()
                     "launch" -> if (value.isNotBlank()) launchApp(context, value)
+                    "sleep" -> WebServerManager.setSleepTimer(context, value.toIntOrNull() ?: 0)
+                    "notify" -> if (value.isNotBlank()) WebServerManager.showTvNotification(context, "📩 $value")
                 }
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
             }
@@ -131,6 +176,7 @@ class WebConfigServer(
                     params["themeIndex"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveThemeIndex(it) }
                     params["autoLaunchPackage"]?.firstOrNull()?.let { prefs.saveAutoLaunchPackage(it) }
                     params["wallpaperIntervalMin"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveWallpaperIntervalMin(it) }
+                    params["ambientTimeoutMin"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveAmbientTimeoutMin(it) }
 
                     prefs.saveShowWeather(params["showWeather"] != null)
                     prefs.saveShowClock(params["showClock"] != null)
@@ -139,12 +185,21 @@ class WebConfigServer(
                     prefs.saveShowDockLabels(params["showDockLabels"] != null)
                     prefs.saveFastMode(params["fastMode"] != null)
                     prefs.saveAlwaysOnServer(params["alwaysOnServer"] != null)
+                    prefs.saveNightDimming(params["nightDimming"] != null)
 
                     params["dockOrder"]?.firstOrNull()?.let { raw ->
                         val list = raw.split(",").filter { it.isNotBlank() }
                         prefs.saveDock(list)
                     }
                     onConfigUpdated()
+                }
+                "/rename-app" -> {
+                    val pkg = params["pkg"]?.firstOrNull().orEmpty()
+                    val newName = params["newName"]?.firstOrNull().orEmpty()
+                    if (pkg.isNotBlank()) {
+                        prefs.setCustomAppName(pkg, newName)
+                        onConfigUpdated()
+                    }
                 }
                 "/install-apk" -> {
                     val tempPath = files["apk"]
@@ -250,23 +305,31 @@ class WebConfigServer(
             .replace("\"", "\\\"")
             .replace("\n", " ")
             .replace("\r", "")
-            .replace("<", "<")
-            .replace(">", ">")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
     }
 
     private fun buildHtml(showToast: Boolean): String {
         val cfg = prefs.load()
-        val apps = allAppsProvider()
+        val apps = allAppsProvider().map { app ->
+            val custom = cfg.customNames[app.packageName]
+            if (!custom.isNullOrBlank()) app.copy(name = custom) else app
+        }
         val alphaPct = (cfg.dockAlpha * 100).toInt()
         val customList = prefs.listCustomWallpapers()
         val isRandomMode = cfg.wallpaperMode == WP_MODE_INTERNET_RANDOM || cfg.wallpaperMode == WP_MODE_CUSTOM_RANDOM
         val remoteReady = MacTvRemoteService.instance != null
+        val sleepLeft = WebServerManager.getRemainingSleepMinutes()
+        val (freeGb, totalGb, usedPct) = getStorageStats()
+        val storageText = String.format(Locale.US, "Свободно %.1f ГБ из %.1f ГБ", freeGb, totalGb)
 
         val remoteBadge = if (remoteReady) {
             """<span class="status-pill ok">● Пульт активен</span>"""
         } else {
             """<span class="status-pill warn">● Включи Спец. возможности</span>"""
         }
+
+        val sleepStatusText = if (sleepLeft > 0) "Осталось: ~$sleepLeft мин" else "Выключен"
 
         val quickLaunchHtml = buildString {
             val dockAppItems = cfg.dockPackages
@@ -289,12 +352,21 @@ class WebConfigServer(
 
         val dockJs = cfg.dockPackages.joinToString(",") { pkg -> """"${escapeJs(pkg)}"""" }
 
+        val renameOptions = apps.joinToString("") { app ->
+            """<option value="${escapeJs(app.packageName)}">${escapeJs(app.name)}</option>"""
+        }
+
         val autoLaunchOptions = buildString {
             append("""<option value="">Выключен (обычный старт)</option>""")
             apps.forEach { app ->
                 val sel = if (cfg.autoLaunchPackage == app.packageName) "selected" else ""
                 append("""<option value="${escapeJs(app.packageName)}" $sel>${escapeJs(app.name)}</option>""")
             }
+        }
+
+        val ambientOptions = AMBIENT_TIMEOUTS.joinToString("") { min ->
+            val sel = if (cfg.ambientTimeoutMin == min) "selected" else ""
+            """<option value="$min" $sel>${formatAmbientTimeout(min)}</option>"""
         }
 
         val intervalOptions = WALLPAPER_INTERVALS.joinToString("") { min ->
@@ -430,6 +502,13 @@ class WebConfigServer(
                 .q-tile:active { background: #0a84ff; }
                 .q-play { color: #30d158; font-size: 12px; margin-left: 8px; }
 
+                .inline-row { display: flex; gap: 8px; }
+                .inline-row input { margin-bottom: 0; flex: 1; }
+                .inline-row button { width: auto; padding: 0 16px; flex-shrink: 0; }
+
+                .storage-bar { height: 8px; border-radius: 6px; background: #262634; overflow: hidden; margin-top: 8px; }
+                .storage-fill { height: 100%; background: linear-gradient(90deg, #0a84ff, #30d158); border-radius: 6px; }
+
                 .wp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
                 .wp-thumb { position: relative; aspect-ratio: 16/10; border-radius: 12px; overflow: hidden; background: #232330; border: 1px solid rgba(255,255,255,0.1); }
                 .wp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -438,6 +517,7 @@ class WebConfigServer(
                 .wp-add-slot { aspect-ratio: 16/10; border-radius: 12px; border: 1.5px dashed rgba(255,255,255,0.22); background: #1e1e2b; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; color: #8ab4f8; font-weight: 600; cursor: pointer; }
 
                 .chips-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+                .chips-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
                 .chip { background: #232330; color: #ccc; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 9px 4px; font-size: 12px; font-weight: 600; cursor: pointer; }
                 .chip.active { background: #0a84ff; color: #fff; border-color: #0a84ff; }
 
@@ -498,7 +578,7 @@ class WebConfigServer(
             <div class="topbar">
                 <div>
                     <h1>MacTV Control</h1>
-                    <div class="topbar-sub">v2.8 • $wpModeLabel</div>
+                    <div class="topbar-sub">v2.9 • $wpModeLabel</div>
                 </div>
                 $remoteBadge
             </div>
@@ -514,6 +594,25 @@ class WebConfigServer(
                         <button type="button" class="r-btn" onclick="sendRemote('vol_down')"><span class="ic">🔉</span>Тише</button>
                         <button type="button" class="r-btn" onclick="sendRemote('mute')"><span class="ic">🔇</span>Звук</button>
                         <button type="button" class="r-btn" onclick="sendRemote('vol_up')"><span class="ic">🔊</span>Громче</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <p class="card-title"><span>😴 Таймер сна</span><span id="sleepStatus" style="color:#64b5f6;">$sleepStatusText</span></p>
+                    <div class="chips-5">
+                        <button type="button" class="chip" onclick="setSleep(0)">Выкл</button>
+                        <button type="button" class="chip" onclick="setSleep(15)">15м</button>
+                        <button type="button" class="chip" onclick="setSleep(30)">30м</button>
+                        <button type="button" class="chip" onclick="setSleep(45)">45м</button>
+                        <button type="button" class="chip" onclick="setSleep(60)">60м</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <p class="card-title">📩 Сообщение на экран ТВ</p>
+                    <div class="inline-row">
+                        <input type="text" id="notifyInput" placeholder="Напр. Иди ужинать!" onkeydown="if(event.key==='Enter'){sendNotify();}">
+                        <button type="button" class="btn" onclick="sendNotify()">Отпр.</button>
                     </div>
                 </div>
 
@@ -572,10 +671,10 @@ class WebConfigServer(
                     </div>
                 </div>
 
-                <!-- ВКЛАДКА 4: СИСТЕМА (часть настроек внутри формы) -->
+                <!-- ВКЛАДКА 4: СИСТЕМА -->
                 <div id="tab-system" class="tab-pane">
                     <div class="card">
-                        <p class="card-title">🎨 Внешний вид</p>
+                        <p class="card-title">🎨 Внешний вид и Ночь</p>
                         <div class="swatches">$themeSwatches</div>
 
                         <div class="slider-block">
@@ -594,6 +693,12 @@ class WebConfigServer(
                             <span>Подписи под иконками</span>
                             <span class="switch"><input type="checkbox" name="showDockLabels" ${if (cfg.showDockLabels) "checked" else ""}><span class="slider-sw"></span></span>
                         </label>
+                        <label class="row-toggle">
+                            <span>🌙 Ночное затемнение (22:00–07:00)</span>
+                            <span class="switch"><input type="checkbox" name="nightDimming" ${if (cfg.nightDimming) "checked" else ""}><span class="slider-sw"></span></span>
+                        </label>
+                        <p class="card-title" style="margin-top:12px;">🖼 Экранная заставка (Ambient Mode)</p>
+                        <select name="ambientTimeoutMin">$ambientOptions</select>
                     </div>
 
                     <div class="card">
@@ -602,7 +707,7 @@ class WebConfigServer(
                         <label class="row-toggle"><span>🌤 Погода</span><span class="switch"><input type="checkbox" name="showWeather" ${if (cfg.showWeather) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>🕒 Часы и дата</span><span class="switch"><input type="checkbox" name="showClock" ${if (cfg.showClock) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>⏱ Секунды</span><span class="switch"><input type="checkbox" name="showSeconds" ${if (cfg.showSeconds) "checked" else ""}><span class="slider-sw"></span></span></label>
-                        <label class="row-toggle"><span>⚡ Виджет ОЗУ и Wi-Fi</span><span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>⚡ Виджет ОЗУ, Wi-Fi и VPN</span><span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>🌐 Веб-сервер всегда (24/7)</span><span class="switch"><input type="checkbox" name="alwaysOnServer" ${if (cfg.alwaysOnServer) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>🚀 Режим «Ракета»</span><span class="switch"><input type="checkbox" name="fastMode" ${if (cfg.fastMode) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <p class="card-title" style="margin-top:14px;">⚡ Автозапуск при старте</p>
@@ -615,8 +720,17 @@ class WebConfigServer(
                 </div>
             </form>
 
-            <!-- ПАПКИ (отдельно от mainForm, показываем на вкладке Док) -->
+            <!-- ПАПКИ И ПЕРЕИМЕНОВАНИЕ (вкладка Док) -->
             <div id="tab-dock-extra" class="tab-pane">
+                <div class="card">
+                    <p class="card-title">✏️ Переименовать приложение</p>
+                    <form action="/rename-app" method="POST">
+                        <select name="pkg">$renameOptions</select>
+                        <input type="text" name="newName" placeholder="Новое имя (пусто — сбросить)">
+                        <button class="btn secondary" type="submit">Сохранить название</button>
+                    </form>
+                </div>
+
                 <div class="card">
                     <p class="card-title">📁 Папки в доке</p>
                     $existingFoldersHtml
@@ -628,8 +742,14 @@ class WebConfigServer(
                 </div>
             </div>
 
-            <!-- APK И БЭКАП (отдельно от mainForm, показываем на вкладке Система) -->
+            <!-- ДИСК, APK И БЭКАП (вкладка Система) -->
             <div id="tab-system-extra" class="tab-pane">
+                <div class="card">
+                    <p class="card-title"><span>💾 Память телевизора</span><span>$usedPct% занято</span></p>
+                    <div class="muted">$storageText</div>
+                    <div class="storage-bar"><div class="storage-fill" style="width:$usedPct%"></div></div>
+                </div>
+
                 <div class="card">
                     <p class="card-title">📦 Установить APK на ТВ</p>
                     <form action="/install-apk" method="POST" enctype="multipart/form-data">
@@ -684,12 +804,25 @@ class WebConfigServer(
 
                 function sendRemote(action, value) {
                     var body = 'action=' + encodeURIComponent(action);
-                    if (value) body += '&value=' + encodeURIComponent(value);
+                    if (value !== undefined) body += '&value=' + encodeURIComponent(value);
                     fetch('/remote', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                         body: body
                     });
+                }
+
+                function setSleep(min) {
+                    sendRemote('sleep', min);
+                    document.getElementById('sleepStatus').innerText = min > 0 ? ('Осталось: ~' + min + ' мин') : 'Выключен';
+                }
+
+                function sendNotify() {
+                    var inp = document.getElementById('notifyInput');
+                    var txt = inp.value.trim();
+                    if (!txt) return;
+                    sendRemote('notify', txt);
+                    inp.value = '';
                 }
 
                 function setIntervalQuick(min, btnEl) {
