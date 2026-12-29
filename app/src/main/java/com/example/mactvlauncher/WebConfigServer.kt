@@ -81,7 +81,7 @@ object WebServerManager {
             am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
             am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
             MacTvRemoteService.instance?.pressHome()
-            Toast.makeText(appCtx, "😴 Таймер сна сработал", Toast.LENGTH_LONG).show()
+            showTvNotification(appCtx, "😴 Таймер сна сработал")
         }
         sleepRunnable = r
         mainHandler.postDelayed(r, minutes * 60_000L)
@@ -96,7 +96,12 @@ object WebServerManager {
 
     fun showTvNotification(context: Context, text: String) {
         mainHandler.post {
-            Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
+            val svc = MacTvRemoteService.instance
+            if (svc != null) {
+                svc.showBigOverlayMessage(text)
+            } else {
+                Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
+            }
         }
     }
 }
@@ -305,8 +310,8 @@ class WebConfigServer(
             .replace("\"", "\\\"")
             .replace("\n", " ")
             .replace("\r", "")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
+            .replace("<", "<")
+            .replace(">", ">")
     }
 
     private fun buildHtml(showToast: Boolean): String {
