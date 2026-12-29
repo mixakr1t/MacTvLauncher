@@ -48,7 +48,6 @@ class WebConfigServer(
                     }
                     "back" -> MacTvRemoteService.instance?.pressBack()
                     "home" -> MacTvRemoteService.instance?.pressHome()
-                    "text" -> if (value.isNotBlank()) MacTvRemoteService.instance?.inputText(value)
                     "launch" -> if (value.isNotBlank()) launchApp(context, value)
                 }
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
@@ -195,9 +194,9 @@ class WebConfigServer(
         val remoteReady = MacTvRemoteService.instance != null
 
         val remoteStatusHtml = if (remoteReady) {
-            """<div class="mode-pill" style="color:#30d158;">🟢 Клавиатура и Назад активны</div>"""
+            """<div class="mode-pill" style="color:#30d158;">🟢 Пульт полностью активен</div>"""
         } else {
-            """<div class="mode-pill" style="color:#ffd60a;">🟡 Включи «MacTV Пульт» в Спец. возможностях ТВ (для Назад и ввода текста)</div>"""
+            """<div class="mode-pill" style="color:#ffd60a;">🟡 Включи «MacTV Пульт» в Спец. возможностях ТВ (для Назад и Домой)</div>"""
         }
 
         val allAppsJs = buildList {
@@ -349,12 +348,9 @@ class WebConfigServer(
                 .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
                 .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 14px; font-weight: 600; }
                 .mode-pill { display: inline-block; background: #232330; color: #8ab4f8; padding: 6px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
-                .remote-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+                .remote-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
                 .r-btn { background: #262636; color: #fff; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; padding: 16px 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
                 .r-btn:active { background: #0a84ff; transform: scale(0.96); }
-                .kbd-row { display: flex; gap: 8px; }
-                .kbd-row input { margin-bottom: 0; flex: 1; }
-                .kbd-row button { width: auto; padding: 0 18px; flex-shrink: 0; }
                 input[type="text"], select {
                     width: 100%; padding: 13px 14px; border-radius: 12px;
                     border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff;
@@ -408,7 +404,7 @@ class WebConfigServer(
             </div>
 
             <div class="card">
-                <p class="card-title">🎮 Пульт и Клавиатура ТВ</p>
+                <p class="card-title">🎮 Пульт ТВ</p>
                 $remoteStatusHtml
                 <div class="remote-grid">
                     <button type="button" class="r-btn" onclick="sendRemote('back')">⬅️ Назад</button>
@@ -417,10 +413,6 @@ class WebConfigServer(
                     <button type="button" class="r-btn" onclick="sendRemote('vol_down')">🔉 Тише</button>
                     <button type="button" class="r-btn" onclick="sendRemote('mute')">🔇 Звук</button>
                     <button type="button" class="r-btn" onclick="sendRemote('vol_up')">🔊 Громче</button>
-                </div>
-                <div class="kbd-row">
-                    <input type="text" id="tvTextInput" placeholder="Ввести текст в YouTube / поиск..." onkeydown="if(event.key==='Enter'){sendTvText();}">
-                    <button type="button" class="btn" onclick="sendTvText()">Отправить</button>
                 </div>
             </div>
 
@@ -568,14 +560,6 @@ class WebConfigServer(
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                         body: body
                     });
-                }
-
-                function sendTvText() {
-                    var inp = document.getElementById('tvTextInput');
-                    var txt = inp.value.trim();
-                    if (!txt) return;
-                    sendRemote('text', txt);
-                    inp.value = '';
                 }
 
                 function pickTheme(idx) {
