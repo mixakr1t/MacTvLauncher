@@ -238,6 +238,26 @@ fun MacTvLauncherApp() {
         }
     }
 
+    // Автоматическая смена обоев по таймеру (работает только в режимах случайных обоев)
+    LaunchedEffect(config.wallpaperMode, config.wallpaperIntervalMin) {
+        val isRandom = config.wallpaperMode == WP_MODE_INTERNET_RANDOM || config.wallpaperMode == WP_MODE_CUSTOM_RANDOM
+        if (isRandom && config.wallpaperIntervalMin > 0) {
+            val intervalMs = config.wallpaperIntervalMin * 60_000L
+            while (true) {
+                delay(intervalMs)
+                if (config.wallpaperMode == WP_MODE_INTERNET_RANDOM) {
+                    if (downloadRandomWallpaper(prefs)) {
+                        config = prefs.load()
+                    }
+                } else if (config.wallpaperMode == WP_MODE_CUSTOM_RANDOM) {
+                    if (prefs.pickNextCustomWallpaper()) {
+                        config = prefs.load()
+                    }
+                }
+            }
+        }
+    }
+
     val serverShouldRun = showSettings || config.alwaysOnServer
     DisposableEffect(serverShouldRun) {
         var server: WebConfigServer? = null
@@ -284,9 +304,13 @@ fun MacTvLauncherApp() {
         }
     }
 
-    val wallpaperBitmap = remember(config.wallpaperVersion) {
-        val file = prefs.getWallpaperFile()
-        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
+    val wallpaperBitmap = remember(config.wallpaperVersion, config.wallpaperMode, config.currentCustomWallpaper) {
+        val file = when (config.wallpaperMode) {
+            WP_MODE_THEME -> null
+            WP_MODE_CUSTOM_RANDOM -> prefs.getCurrentCustomWallpaperFile()
+            else -> prefs.getWallpaperFile()
+        }
+        if (file != null && file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
     }
 
     val visibleApps = remember(allApps, config.hiddenPackages, config.allAppsOrder) {
@@ -408,7 +432,7 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 3. Нижний macOS Док (поддерживает и приложения, и папки 2x2)
+        // 3. Нижний macOS Док
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -538,7 +562,7 @@ fun MacTvLauncherApp() {
             }
         }
 
-        // 4. Открытая папка из дока
+        // 4. Открытая папка
         openedFolder?.let { folder ->
             val folderApps = folder.packages.mapNotNull { pkg -> allApps.find { it.packageName == pkg } }
             FolderOverlay(
@@ -560,7 +584,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 5. Все приложения (с авто-прокруткой при переносе!)
+        // 5. Все приложения
         if (showAllApps) {
             AllAppsOverlay(
                 apps = visibleApps,
@@ -604,7 +628,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 7. Меню для иконки или папки В ДОКЕ
+        // 7. Меню дока
         dockActionEntry?.let { entry ->
             val actions = buildList {
                 add("➖ Убрать из дока" to {
@@ -641,7 +665,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 8. Меню для иконки во "ВСЕХ ПРИЛОЖЕНИЯХ"
+        // 8. Меню всех приложений
         drawerActionApp?.let { app ->
             val inDock = config.dockPackages.contains(app.packageName)
             ActionMenuDialog(
@@ -680,7 +704,7 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // 9. Диалог добавления приложения в папку с пульта
+        // 9. Диалог папок
         folderPickerApp?.let { app ->
             val actions = buildList {
                 config.folders.forEach { folder ->
@@ -1044,7 +1068,6 @@ fun AllAppsOverlay(
         if (grabbedPkg == null) -1 else apps.indexOfFirst { it.packageName == grabbedPkg }
     }
 
-    // Авто-прокрутка сетки вверх и вниз вслед за переносимой иконкой
     LaunchedEffect(grabbedIndex, isReorderMode) {
         if (isReorderMode && grabbedIndex >= 0) {
             val scrollTarget = (grabbedIndex - 6).coerceAtLeast(0)
@@ -1227,6 +1250,8 @@ fun SettingsOverlay(
     val qrBitmap = remember(url) { generateQrBitmap(url).asImageBitmap() }
     val scrollState = rememberScrollState()
     val closeBtnFocus = remember { FocusRequester() }
+    val customCount = remember(config.wallpaperVersion) { prefs.listCustomWallpapers().size }
+    val isRandomMode = config.wallpaperMode == WP_MODE_INTERNET_RANDOM || config.wallpaperMode == WP_MODE_CUSTOM_RANDOM
 
     LaunchedEffect(Unit) {
         delay(80)
@@ -1249,7 +1274,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.5", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.6", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
@@ -1262,7 +1287,7 @@ fun SettingsOverlay(
                 modifier = Modifier.weight(1f).verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("🎨 Внешний вид и Док", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("🎨 Внешний вид и Обои", color = Color(0xFF8AB4F8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
 
                 SettingStepperRow("Размер иконок: ${config.iconSizeDp}", {
                     prefs.saveIconSize(config.iconSizeDp - 4); onConfigChanged()
@@ -1288,7 +1313,35 @@ fun SettingsOverlay(
                     onConfigChanged()
                 }
 
-                SettingsButton(if (isLoadingWallpaper) "⏳ Загружаю обои..." else "🎲 Случайные HD-обои", fullWidth = true, onClick = onLoadRandomWallpaper)
+                SettingsButton(
+                    text = if (isLoadingWallpaper) "⏳ Качаю обои из сети..." else "🎲 Случайные обои из интернета",
+                    fullWidth = true,
+                    onClick = onLoadRandomWallpaper
+                )
+
+                if (customCount > 0) {
+                    SettingsButton(
+                        text = "🖼 Свои случайные обои ($customCount/10)",
+                        fullWidth = true
+                    ) {
+                        prefs.pickNextCustomWallpaper()
+                        prefs.saveWallpaperMode(WP_MODE_CUSTOM_RANDOM)
+                        onConfigChanged()
+                    }
+                }
+
+                // Появляется ТОЛЬКО если выбраны случайные обои (из интернета или свои)
+                if (isRandomMode) {
+                    SettingsButton(
+                        text = "⏱ Смена обоев: ${formatWallpaperInterval(config.wallpaperIntervalMin)}",
+                        fullWidth = true
+                    ) {
+                        val curIdx = WALLPAPER_INTERVALS.indexOf(config.wallpaperIntervalMin).coerceAtLeast(0)
+                        val nextVal = WALLPAPER_INTERVALS[(curIdx + 1) % WALLPAPER_INTERVALS.size]
+                        prefs.saveWallpaperIntervalMin(nextVal)
+                        onConfigChanged()
+                    }
+                }
 
                 SettingsButton(if (config.showDockLabels) "🏷 Подписи в доке: ВКЛ" else "🏷 Подписи в доке: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowDockLabels(!config.showDockLabels); onConfigChanged()
