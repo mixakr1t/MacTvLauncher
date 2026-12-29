@@ -162,14 +162,20 @@ fun MacTvLauncherApp() {
     val scope = rememberCoroutineScope()
 
     var config by remember { mutableStateOf(prefs.load()) }
-    var allApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
+    var rawApps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
     var tvSources by remember { mutableStateOf<List<TvSourceItem>>(emptyList()) }
     var weather by remember { mutableStateOf(WeatherData("...", "Обновление", "🌤", config.city)) }
     var systemText by remember { mutableStateOf("") }
+    var ramToastText by remember { mutableStateOf<String?>(null) }
     var currentTime by remember { mutableStateOf("") }
     var currentDate by remember { mutableStateOf("") }
+    var currentHour by remember { mutableStateOf(12) }
     var serverStatus by remember { mutableStateOf("🟢 Сервер готов") }
     var isLoadingWallpaper by remember { mutableStateOf(false) }
+
+    // Ambient Mode (экранная заставка)
+    var lastInteractionMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var isAmbientMode by remember { mutableStateOf(false) }
 
     var showAllApps by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -186,7 +192,14 @@ fun MacTvLauncherApp() {
     var isDrawerReorderMode by remember { mutableStateOf(false) }
     var grabbedDrawerPkg by remember { mutableStateOf<String?>(null) }
 
-    val homeInteractive = !showAllApps && !showSettings && !showSources &&
+    val allApps = remember(rawApps, config.customNames) {
+        rawApps.map { app ->
+            val custom = config.customNames[app.packageName]
+            if (!custom.isNullOrBlank()) app.copy(name = custom) else app
+        }
+    }
+
+    val homeInteractive = !isAmbientMode && !showAllApps && !showSettings && !showSources &&
         openedFolderId == null && dockActionEntry == null && drawerActionApp == null && folderPickerApp == null
 
     LaunchedEffect(homeInteractive) {
@@ -197,10 +210,10 @@ fun MacTvLauncherApp() {
     }
 
     LaunchedEffect(Unit) {
-        allApps = loadInstalledApps(context)
+        rawApps = loadInstalledApps(context)
         tvSources = loadTvSources(context)
-        if (config.dockPackages.isEmpty() && allApps.isNotEmpty()) {
-            val defaultDock = allApps.take(5).map { it.packageName }
+        if (config.dockPackages.isEmpty() && rawApps.isNotEmpty()) {
+            val defaultDock = rawApps.take(5).map { it.packageName }
             prefs.saveDock(defaultDock)
             config = prefs.load()
         }
@@ -211,9 +224,9 @@ fun MacTvLauncherApp() {
         }
     }
 
-    LaunchedEffect(allApps) {
-        if (allApps.isNotEmpty()) {
-            WebServerManager.cachedApps = allApps
+    LaunchedEffect(rawApps) {
+        if (rawApps.isNotEmpty()) {
+            WebServerManager.cachedApps = rawApps
         }
     }
 
@@ -221,10 +234,26 @@ fun MacTvLauncherApp() {
         val timeFmt = SimpleDateFormat(if (config.showSeconds) "HH:mm:ss" else "HH:mm", Locale("ru"))
         val dateFmt = SimpleDateFormat("EE, d MMMM", Locale("ru"))
         while (true) {
-            val now = Date()
+            val cal = Calendar.getInstance()
+            currentHour = cal.get(Calendar.HOUR_OF_DAY)
+            val now = cal.time
             currentTime = timeFmt.format(now)
             currentDate = dateFmt.format(now)
             delay(1000)
+        }
+    }
+
+    // Проверка бездействия для экранной заставки
+    LaunchedEffect(config.ambientTimeoutMin, homeInteractive, isDockReorderMode) {
+        if (config.ambientTimeoutMin > 0 && homeInteractive && !isDockReorderMode) {
+            val timeoutMs = config.ambientTimeoutMin * 60_000L
+            while (true) {
+                delay(5000)
+                if (System.currentTimeMillis() - lastInteractionMs >= timeoutMs) {
+                    isAmbientMode = true
+                    break
+                }
+            }
         }
     }
 
@@ -243,7 +272,6 @@ fun MacTvLauncherApp() {
         }
     }
 
-    // Автоматическая смена обоев по таймеру (работает только в режимах случайных обоев)
     LaunchedEffect(config.wallpaperMode, config.wallpaperIntervalMin) {
         val isRandom = config.wallpaperMode == WP_MODE_INTERNET_RANDOM || config.wallpaperMode == WP_MODE_CUSTOM_RANDOM
         if (isRandom && config.wallpaperIntervalMin > 0) {
@@ -282,7 +310,9 @@ fun MacTvLauncherApp() {
     }
 
     BackHandler {
+        lastInteractionMs = System.currentTimeMillis()
         when {
+            isAmbientMode -> isAmbientMode = false
             folderPickerApp != null -> folderPickerApp = null
             dockActionEntry != null -> dockActionEntry = null
             drawerActionApp != null -> drawerActionApp = null
@@ -335,7 +365,21 @@ fun MacTvLauncherApp() {
         config.folders.find { it.id == openedFolderId }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val isNightTime = currentHour >= 22 || currentHour < 7
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                lastInteractionMs = System.currentTimeMillis()
+                if (isAmbientMode && event.type == KeyEventType.KeyDown) {
+                    isAmbientMode = false
+                    true
+                } else {
+                    false
+                }
+            }
+    ) {
         // 1. Фон
         if (wallpaperBitmap != null) {
             Image(
@@ -351,6 +395,40 @@ fun MacTvLauncherApp() {
                     .fillMaxSize()
                     .background(Brush.linearGradient(colors = colors))
             )
+        }
+
+        // Ночное затемнение обоев (22:00 - 07:00)
+        if (config.nightDimming && isNightTime) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x88000000))
+            )
+        }
+
+        // РЕЖИМ ЗАСТАВКИ (Ambient Mode)
+        if (isAmbientMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x44000000))
+                    .clickable {
+                        lastInteractionMs = System.currentTimeMillis()
+                        isAmbientMode = false
+                    }
+                    .padding(64.dp),
+                contentAlignment = Alignment.BottomStart
+            ) {
+                Column {
+                    Text(currentTime, color = Color.White, fontSize = 86.sp, fontWeight = FontWeight.Light)
+                    Text(currentDate, color = Color(0xCCFFFFFF), fontSize = 26.sp, fontWeight = FontWeight.Normal)
+                    if (config.showWeather && weather.code != -1) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("${weather.icon} ${weather.temp} • ${weather.condition}", color = Color(0xBBFFFFFF), fontSize = 20.sp)
+                    }
+                }
+            }
+            return@Box
         }
 
         // 2. Верхняя панель
@@ -374,9 +452,20 @@ fun MacTvLauncherApp() {
                     }
                 }
                 if (config.showSystemWidget && systemText.isNotBlank()) {
-                    GlassWidget(alpha = config.dockAlpha) {
-                        Text(systemText, color = Color(0xFFE0E0FF), fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    }
+                    ClickableSystemWidget(
+                        text = ramToastText ?: systemText,
+                        alpha = config.dockAlpha,
+                        enabled = homeInteractive && !isDockReorderMode,
+                        onClick = {
+                            scope.launch {
+                                val freed = cleanRamMemory(context)
+                                systemText = getSystemStatsText(context)
+                                ramToastText = if (freed > 0) "🧹 Освобождено ~$freed МБ ОЗУ" else "✨ Память оптимизирована"
+                                delay(2500)
+                                ramToastText = null
+                            }
+                        }
+                    )
                 }
             }
 
@@ -760,6 +849,23 @@ fun MacTvLauncherApp() {
                 onClose = { showSettings = false }
             )
         }
+    }
+}
+
+@Composable
+fun ClickableSystemWidget(text: String, alpha: Float, enabled: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (focused && enabled) Color(0xFF0A84FF) else Color(0xFF161620).copy(alpha = alpha))
+            .border(if (focused && enabled) 2.dp else 1.dp, if (focused && enabled) Color.White else Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = Color(0xFFE0E0FF), fontSize = 15.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -1267,7 +1373,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.8", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v2.9", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
@@ -1323,7 +1429,6 @@ fun SettingsOverlay(
                     }
                 }
 
-                // Появляется ТОЛЬКО если выбраны случайные обои (из интернета или свои)
                 if (isRandomMode) {
                     SettingsButton(
                         text = "⏱ Смена обоев: ${formatWallpaperInterval(config.wallpaperIntervalMin)}",
@@ -1334,6 +1439,17 @@ fun SettingsOverlay(
                         prefs.saveWallpaperIntervalMin(nextVal)
                         onConfigChanged()
                     }
+                }
+
+                SettingsButton(if (config.nightDimming) "🌙 Ночное затемнение: ВКЛ" else "🌙 Ночное затемнение: ВЫКЛ", fullWidth = true) {
+                    prefs.saveNightDimming(!config.nightDimming); onConfigChanged()
+                }
+
+                SettingsButton("🖼 Заставка (Ambient): ${formatAmbientTimeout(config.ambientTimeoutMin)}", fullWidth = true) {
+                    val curIdx = AMBIENT_TIMEOUTS.indexOf(config.ambientTimeoutMin).coerceAtLeast(0)
+                    val nextVal = AMBIENT_TIMEOUTS[(curIdx + 1) % AMBIENT_TIMEOUTS.size]
+                    prefs.saveAmbientTimeoutMin(nextVal)
+                    onConfigChanged()
                 }
 
                 SettingsButton(if (config.showDockLabels) "🏷 Подписи в доке: ВКЛ" else "🏷 Подписи в доке: ВЫКЛ", fullWidth = true) {
@@ -1355,7 +1471,7 @@ fun SettingsOverlay(
                     prefs.saveShowSeconds(!config.showSeconds); onConfigChanged()
                 }
 
-                SettingsButton(if (config.showSystemWidget) "⚡ Виджет ОЗУ и Wi-Fi: ВКЛ" else "⚡ Виджет ОЗУ и Wi-Fi: ВЫКЛ", fullWidth = true) {
+                SettingsButton(if (config.showSystemWidget) "⚡ Виджет ОЗУ, Wi-Fi и VPN: ВКЛ" else "⚡ Виджет ОЗУ, Wi-Fi и VPN: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowSystemWidget(!config.showSystemWidget); onConfigChanged()
                 }
 
