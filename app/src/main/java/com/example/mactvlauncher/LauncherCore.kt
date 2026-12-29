@@ -31,6 +31,24 @@ import java.net.URL
 import java.net.URLEncoder
 
 const val FOLDER_PREFIX = "folder:"
+const val WP_MODE_THEME = "theme"
+const val WP_MODE_SINGLE = "single"
+const val WP_MODE_INTERNET_RANDOM = "internet_random"
+const val WP_MODE_CUSTOM_RANDOM = "custom_random"
+
+val WALLPAPER_INTERVALS = listOf(0, 1, 5, 15, 30, 60, 360, 1440)
+
+fun formatWallpaperInterval(min: Int): String = when (min) {
+    0 -> "Выкл (вручную)"
+    1 -> "1 минута"
+    5 -> "5 минут"
+    15 -> "15 минут"
+    30 -> "30 минут"
+    60 -> "1 час"
+    360 -> "6 часов"
+    1440 -> "24 часа"
+    else -> "$min мин"
+}
 
 data class AppItem(
     val name: String,
@@ -76,6 +94,9 @@ data class LauncherConfig(
     val themeIndex: Int,
     val iconSizeDp: Int,
     val maxDockApps: Int,
+    val wallpaperMode: String,
+    val wallpaperIntervalMin: Int,
+    val currentCustomWallpaper: String,
     val wallpaperVersion: Long
 )
 
@@ -112,6 +133,9 @@ class LauncherPrefs(private val context: Context) {
             themeIndex = prefs.getInt("theme_idx", 0).coerceIn(0, 4),
             iconSizeDp = prefs.getInt("icon_size", 56).coerceIn(40, 96),
             maxDockApps = prefs.getInt("max_dock", 7).coerceIn(3, 10),
+            wallpaperMode = prefs.getString("wp_mode", WP_MODE_THEME) ?: WP_MODE_THEME,
+            wallpaperIntervalMin = prefs.getInt("wp_interval_min", 30),
+            currentCustomWallpaper = prefs.getString("wp_custom_current", "") ?: "",
             wallpaperVersion = prefs.getLong("wp_ver", 0L)
         )
     }
@@ -225,6 +249,15 @@ class LauncherPrefs(private val context: Context) {
         prefs.edit().putInt("max_dock", count.coerceIn(3, 10)).apply()
     }
 
+    fun saveWallpaperMode(mode: String) {
+        prefs.edit().putString("wp_mode", mode).apply()
+        bumpWallpaperVersion()
+    }
+
+    fun saveWallpaperIntervalMin(minutes: Int) {
+        prefs.edit().putInt("wp_interval_min", minutes).apply()
+    }
+
     fun bumpWallpaperVersion() {
         prefs.edit().putLong("wp_ver", System.currentTimeMillis()).apply()
     }
@@ -232,10 +265,78 @@ class LauncherPrefs(private val context: Context) {
     fun clearCustomWallpaper() {
         val f = getWallpaperFile()
         if (f.exists()) f.delete()
+        prefs.edit().putString("wp_mode", WP_MODE_THEME).apply()
         bumpWallpaperVersion()
     }
 
     fun getWallpaperFile(): File = File(context.filesDir, "custom_wallpaper.jpg")
+
+    fun getCustomWallpapersDir(): File {
+        val dir = File(context.filesDir, "custom_wallpapers")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun listCustomWallpapers(): List<File> {
+        return getCustomWallpapersDir().listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".jpg") }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    fun addCustomWallpaper(src: File): Boolean {
+        val existing = listCustomWallpapers()
+        if (existing.size >= 10) return false
+        return try {
+            val bmp = BitmapFactory.decodeFile(src.absolutePath) ?: return false
+            val scaled = Bitmap.createScaledBitmap(bmp, 1920, 1080, true)
+            val dst = File(getCustomWallpapersDir(), "wp_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(dst).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            }
+            bmp.recycle()
+            scaled.recycle()
+            if (prefs.getString("wp_custom_current", "").isNullOrBlank()) {
+                prefs.edit().putString("wp_custom_current", dst.name).apply()
+            }
+            bumpWallpaperVersion()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun deleteCustomWallpaper(fileName: String) {
+        val f = File(getCustomWallpapersDir(), fileName)
+        if (f.exists()) f.delete()
+        val remaining = listCustomWallpapers()
+        if (remaining.isEmpty() && load().wallpaperMode == WP_MODE_CUSTOM_RANDOM) {
+            saveWallpaperMode(WP_MODE_THEME)
+        } else {
+            if (load().currentCustomWallpaper == fileName) {
+                prefs.edit().putString("wp_custom_current", remaining.firstOrNull()?.name ?: "").apply()
+            }
+            bumpWallpaperVersion()
+        }
+    }
+
+    fun pickNextCustomWallpaper(): Boolean {
+        val list = listCustomWallpapers()
+        if (list.isEmpty()) return false
+        val current = load().currentCustomWallpaper
+        val candidates = if (list.size > 1) list.filter { it.name != current } else list
+        val picked = candidates.random()
+        prefs.edit().putString("wp_custom_current", picked.name).apply()
+        bumpWallpaperVersion()
+        return true
+    }
+
+    fun getCurrentCustomWallpaperFile(): File? {
+        val list = listCustomWallpapers()
+        if (list.isEmpty()) return null
+        val current = load().currentCustomWallpaper
+        return list.find { it.name == current } ?: list.first()
+    }
 
     fun exportBackupJson(): String {
         val c = load()
@@ -257,6 +358,8 @@ class LauncherPrefs(private val context: Context) {
             put("theme_idx", c.themeIndex)
             put("icon_size", c.iconSizeDp)
             put("max_dock", c.maxDockApps)
+            put("wp_mode", c.wallpaperMode)
+            put("wp_interval_min", c.wallpaperIntervalMin)
         }.toString(2)
     }
 
@@ -281,6 +384,8 @@ class LauncherPrefs(private val context: Context) {
                 if (j.has("theme_idx")) putInt("theme_idx", j.optInt("theme_idx", 0))
                 if (j.has("icon_size")) putInt("icon_size", j.optInt("icon_size", 56))
                 if (j.has("max_dock")) putInt("max_dock", j.optInt("max_dock", 7))
+                if (j.has("wp_mode")) putString("wp_mode", j.optString("wp_mode", WP_MODE_THEME))
+                if (j.has("wp_interval_min")) putInt("wp_interval_min", j.optInt("wp_interval_min", 30))
             }.apply()
             true
         } catch (_: Exception) {
@@ -300,26 +405,54 @@ fun installApkFile(context: Context, apkFile: File) {
     } catch (_: Exception) {}
 }
 
-fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
-    return try {
-        val url = URL("https://picsum.photos/1920/1080?random=${System.currentTimeMillis()}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
+private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
+    var currentUrl = startUrl
+    repeat(5) {
+        val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             connectTimeout = 10000
-            readTimeout = 10000
-            setRequestProperty("User-Agent", "MacTvLauncher/2.5")
+            readTimeout = 12000
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/2.6")
         }
-        val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) } ?: return false
-        val dst = prefs.getWallpaperFile()
-        FileOutputStream(dst).use { out ->
-            bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        val code = conn.responseCode
+        if (code in 300..399) {
+            val loc = conn.getHeaderField("Location") ?: return null
+            currentUrl = URL(URL(currentUrl), loc).toString()
+            conn.disconnect()
+        } else if (code == 200) {
+            return conn.inputStream.use { BitmapFactory.decodeStream(it) }
+        } else {
+            conn.disconnect()
+            return null
         }
-        bmp.recycle()
-        prefs.bumpWallpaperVersion()
-        true
-    } catch (_: Exception) {
-        false
     }
+    return null
+}
+
+fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
+    val seed = System.currentTimeMillis()
+    val sources = listOf(
+        "https://picsum.photos/1920/1080?random=$seed",
+        "https://bing.biturl.top/?resolution=1920&format=image&index=random&mkt=en-US",
+        "https://loremflickr.com/1920/1080/landscape,nature?lock=${seed % 10000}"
+    )
+    for (url in sources) {
+        try {
+            val bmp = downloadBitmapWithRedirects(url) ?: continue
+            val scaled = Bitmap.createScaledBitmap(bmp, 1920, 1080, true)
+            val dst = prefs.getWallpaperFile()
+            FileOutputStream(dst).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            bmp.recycle()
+            scaled.recycle()
+            prefs.saveWallpaperMode(WP_MODE_INTERNET_RANDOM)
+            return true
+        } catch (_: Exception) {
+            continue
+        }
+    }
+    return false
 }
 
 suspend fun downloadRandomWallpaper(prefs: LauncherPrefs): Boolean = withContext(Dispatchers.IO) {
@@ -441,7 +574,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/2.5")
+        setRequestProperty("User-Agent", "MacTvLauncher/2.6")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
