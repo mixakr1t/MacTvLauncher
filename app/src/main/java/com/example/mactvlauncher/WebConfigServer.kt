@@ -3,6 +3,8 @@ package com.example.mactvlauncher
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.view.KeyEvent
 import fi.iki.elonen.NanoHTTPD
 import java.io.File
 import java.io.FileOutputStream
@@ -31,6 +33,27 @@ class WebConfigServer(
             } catch (_: Exception) {}
 
             val params = session.parameters
+
+            if (session.uri == "/remote") {
+                val action = params["action"]?.firstOrNull().orEmpty()
+                val value = params["value"]?.firstOrNull().orEmpty()
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                when (action) {
+                    "vol_up" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    "vol_down" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    "mute" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                    "play_pause" -> {
+                        am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                        am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                    }
+                    "back" -> MacTvRemoteService.instance?.pressBack()
+                    "home" -> MacTvRemoteService.instance?.pressHome()
+                    "text" -> if (value.isNotBlank()) MacTvRemoteService.instance?.inputText(value)
+                    "launch" -> if (value.isNotBlank()) launchApp(context, value)
+                }
+                return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
+            }
+
             when (session.uri) {
                 "/save" -> {
                     params["city"]?.firstOrNull()?.let { prefs.saveCity(it) }
@@ -159,8 +182,8 @@ class WebConfigServer(
             .replace("\"", "\\\"")
             .replace("\n", " ")
             .replace("\r", "")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
+            .replace("<", "<")
+            .replace(">", ">")
     }
 
     private fun buildHtml(showToast: Boolean): String {
@@ -169,13 +192,20 @@ class WebConfigServer(
         val alphaPct = (cfg.dockAlpha * 100).toInt()
         val customList = prefs.listCustomWallpapers()
         val isRandomMode = cfg.wallpaperMode == WP_MODE_INTERNET_RANDOM || cfg.wallpaperMode == WP_MODE_CUSTOM_RANDOM
+        val remoteReady = MacTvRemoteService.instance != null
+
+        val remoteStatusHtml = if (remoteReady) {
+            """<div class="mode-pill" style="color:#30d158;">🟢 Клавиатура и Назад активны</div>"""
+        } else {
+            """<div class="mode-pill" style="color:#ffd60a;">🟡 Включи «MacTV Пульт» в Спец. возможностях ТВ (для Назад и ввода текста)</div>"""
+        }
 
         val allAppsJs = buildList {
             cfg.folders.forEach { f ->
-                add("""{"pkg":"$FOLDER_PREFIX${escapeJs(f.id)}","name":"📁 ${escapeJs(f.name)}"}""")
+                add("""{"pkg":"$FOLDER_PREFIX${escapeJs(f.id)}","name":"📁 ${escapeJs(f.name)}","isFolder":true}""")
             }
             apps.forEach { app ->
-                add("""{"pkg":"${escapeJs(app.packageName)}","name":"${escapeJs(app.name)}"}""")
+                add("""{"pkg":"${escapeJs(app.packageName)}","name":"${escapeJs(app.name)}","isFolder":false}""")
             }
         }.joinToString(",")
 
@@ -319,6 +349,12 @@ class WebConfigServer(
                 .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
                 .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 14px; font-weight: 600; }
                 .mode-pill { display: inline-block; background: #232330; color: #8ab4f8; padding: 6px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
+                .remote-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+                .r-btn { background: #262636; color: #fff; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; padding: 16px 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+                .r-btn:active { background: #0a84ff; transform: scale(0.96); }
+                .kbd-row { display: flex; gap: 8px; }
+                .kbd-row input { margin-bottom: 0; flex: 1; }
+                .kbd-row button { width: auto; padding: 0 18px; flex-shrink: 0; }
                 input[type="text"], select {
                     width: 100%; padding: 13px 14px; border-radius: 12px;
                     border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff;
@@ -349,8 +385,9 @@ class WebConfigServer(
                 .chk-row { display: flex; align-items: center; gap: 10px; padding: 7px 4px; font-size: 15px; border-bottom: 1px solid rgba(255,255,255,0.05); }
                 .app-item { display: flex; align-items: center; justify-content: space-between; background: #232330; padding: 10px 12px; border-radius: 12px; font-size: 15px; }
                 .app-actions { display: flex; gap: 6px; }
-                .mini-btn { background: #323244; color: #fff; border: none; border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600; }
+                .mini-btn { background: #323244; color: #fff; border: none; border-radius: 8px; padding: 6px 10px; font-size: 14px; font-weight: 600; cursor: pointer; }
                 .mini-btn.add { background: #0a84ff; }
+                .mini-btn.play { background: #30d158; color: #000; }
                 .mini-btn.del { background: rgba(255, 69, 58, 0.25); color: #ff6961; }
 
                 .btn { display: block; text-align: center; text-decoration: none; width: 100%; padding: 15px; border: none; border-radius: 14px; background: #0a84ff; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
@@ -367,7 +404,24 @@ class WebConfigServer(
             $toastHtml
             <div class="header">
                 <h1>MacTV Control</h1>
-                <span class="badge">v2.6 Online</span>
+                <span class="badge">v2.7 Online</span>
+            </div>
+
+            <div class="card">
+                <p class="card-title">🎮 Пульт и Клавиатура ТВ</p>
+                $remoteStatusHtml
+                <div class="remote-grid">
+                    <button type="button" class="r-btn" onclick="sendRemote('back')">⬅️ Назад</button>
+                    <button type="button" class="r-btn" onclick="sendRemote('home')">🏠 Домой</button>
+                    <button type="button" class="r-btn" onclick="sendRemote('play_pause')">⏯ Пауза</button>
+                    <button type="button" class="r-btn" onclick="sendRemote('vol_down')">🔉 Тише</button>
+                    <button type="button" class="r-btn" onclick="sendRemote('mute')">🔇 Звук</button>
+                    <button type="button" class="r-btn" onclick="sendRemote('vol_up')">🔊 Громче</button>
+                </div>
+                <div class="kbd-row">
+                    <input type="text" id="tvTextInput" placeholder="Ввести текст в YouTube / поиск..." onkeydown="if(event.key==='Enter'){sendTvText();}">
+                    <button type="button" class="btn" onclick="sendTvText()">Отправить</button>
+                </div>
             </div>
 
             <div class="card">
@@ -480,7 +534,7 @@ class WebConfigServer(
                 <div class="card">
                     <p class="card-title">🚀 Порядок иконок в доке</p>
                     <div id="dockList" class="dock-list"></div>
-                    <p class="card-title" style="margin-top:18px;">➕ Добавить в док</p>
+                    <p class="card-title" style="margin-top:18px;">➕ Все приложения (запуск / в док)</p>
                     <input type="text" id="appSearch" placeholder="Поиск приложения или папки..." oninput="renderApps()" style="margin-bottom:8px;">
                     <div id="allAppsList" class="all-apps-list"></div>
                 </div>
@@ -505,6 +559,24 @@ class WebConfigServer(
             <script>
                 var allApps = [$allAppsJs];
                 var dockPkgs = [$dockJs];
+
+                function sendRemote(action, value) {
+                    var body = 'action=' + encodeURIComponent(action);
+                    if (value) body += '&value=' + encodeURIComponent(value);
+                    fetch('/remote', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: body
+                    });
+                }
+
+                function sendTvText() {
+                    var inp = document.getElementById('tvTextInput');
+                    var txt = inp.value.trim();
+                    if (!txt) return;
+                    sendRemote('text', txt);
+                    inp.value = '';
+                }
 
                 function pickTheme(idx) {
                     document.getElementById('themeIndex').value = idx;
@@ -551,9 +623,11 @@ class WebConfigServer(
                     }
                     for (var i = 0; i < dockPkgs.length; i++) {
                         var pkg = dockPkgs[i];
+                        var playBtn = pkg.indexOf('folder:') === 0 ? '' : '<button type="button" class="mini-btn play" onclick="sendRemote(\'launch\',\'' + pkg + '\')">▶️</button>';
                         dockHtml += '<div class="app-item">' +
                             '<span>' + (i + 1) + '. ' + findAppName(pkg) + '</span>' +
                             '<div class="app-actions">' +
+                                playBtn +
                                 '<button type="button" class="mini-btn" onclick="moveDock(' + i + ',-1)">↑</button>' +
                                 '<button type="button" class="mini-btn" onclick="moveDock(' + i + ',1)">↓</button>' +
                                 '<button type="button" class="mini-btn del" onclick="removeDock(\'' + pkg + '\')">✕</button>' +
@@ -568,9 +642,13 @@ class WebConfigServer(
                         var a = allApps[j];
                         if (dockPkgs.indexOf(a.pkg) !== -1) continue;
                         if (q && a.name.toLowerCase().indexOf(q) === -1) continue;
+                        var pBtn = a.isFolder ? '' : '<button type="button" class="mini-btn play" onclick="sendRemote(\'launch\',\'' + a.pkg + '\')">▶️</button>';
                         availHtml += '<div class="app-item">' +
                             '<span>' + a.name + '</span>' +
-                            '<button type="button" class="mini-btn add" onclick="addDock(\'' + a.pkg + '\')">+ В док</button>' +
+                            '<div class="app-actions">' +
+                                pBtn +
+                                '<button type="button" class="mini-btn add" onclick="addDock(\'' + a.pkg + '\')">+ В док</button>' +
+                            '</div>' +
                         '</div>';
                     }
                     document.getElementById('allAppsList').innerHTML = availHtml;
