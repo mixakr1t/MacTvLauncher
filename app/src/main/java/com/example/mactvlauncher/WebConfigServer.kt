@@ -39,6 +39,7 @@ class WebConfigServer(
                     params["dockAlpha"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveDockAlpha(it / 100f) }
                     params["themeIndex"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveThemeIndex(it) }
                     params["autoLaunchPackage"]?.firstOrNull()?.let { prefs.saveAutoLaunchPackage(it) }
+                    params["wallpaperIntervalMin"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveWallpaperIntervalMin(it) }
 
                     prefs.saveShowWeather(params["showWeather"] != null)
                     prefs.saveShowClock(params["showClock"] != null)
@@ -87,12 +88,32 @@ class WebConfigServer(
                     val tempPath = files["wallpaper"]
                     if (tempPath != null) {
                         saveCompressedWallpaper(File(tempPath), prefs.getWallpaperFile())
-                        prefs.bumpWallpaperVersion()
+                        prefs.saveWallpaperMode(WP_MODE_SINGLE)
                         onConfigUpdated()
                     }
                 }
                 "/random-wallpaper" -> {
                     if (downloadRandomWallpaperSync(prefs)) {
+                        onConfigUpdated()
+                    }
+                }
+                "/upload-custom-random" -> {
+                    val tempPath = files["customWallpaper"]
+                    if (tempPath != null && prefs.addCustomWallpaper(File(tempPath))) {
+                        onConfigUpdated()
+                    }
+                }
+                "/use-custom-random" -> {
+                    if (prefs.listCustomWallpapers().isNotEmpty()) {
+                        prefs.pickNextCustomWallpaper()
+                        prefs.saveWallpaperMode(WP_MODE_CUSTOM_RANDOM)
+                        onConfigUpdated()
+                    }
+                }
+                "/delete-custom-random" -> {
+                    val fileName = params["fileName"]?.firstOrNull().orEmpty()
+                    if (fileName.isNotBlank()) {
+                        prefs.deleteCustomWallpaper(fileName)
                         onConfigUpdated()
                     }
                 }
@@ -146,7 +167,8 @@ class WebConfigServer(
         val cfg = prefs.load()
         val apps = allAppsProvider()
         val alphaPct = (cfg.dockAlpha * 100).toInt()
-        val hasCustomWp = prefs.getWallpaperFile().exists()
+        val customList = prefs.listCustomWallpapers()
+        val isRandomMode = cfg.wallpaperMode == WP_MODE_INTERNET_RANDOM || cfg.wallpaperMode == WP_MODE_CUSTOM_RANDOM
 
         val allAppsJs = buildList {
             cfg.folders.forEach { f ->
@@ -168,6 +190,64 @@ class WebConfigServer(
                 append("""<option value="${escapeJs(app.packageName)}" $sel>${escapeJs(app.name)}</option>""")
             }
         }
+
+        val intervalOptions = WALLPAPER_INTERVALS.joinToString("") { min ->
+            val sel = if (cfg.wallpaperIntervalMin == min) "selected" else ""
+            """<option value="$min" $sel>${formatWallpaperInterval(min)}</option>"""
+        }
+
+        val wpModeLabel = when (cfg.wallpaperMode) {
+            WP_MODE_INTERNET_RANDOM -> "🌐 Случайные из интернета"
+            WP_MODE_CUSTOM_RANDOM -> "🖼 Свои случайные (${customList.size}/10)"
+            WP_MODE_SINGLE -> "🖼 Своя картинка"
+            else -> "🌈 Встроенный градиент"
+        }
+
+        val customWpListHtml = if (customList.isEmpty()) {
+            """<div style="color:#888;font-size:13px;margin-bottom:10px;">Пока не загружено ни одной картинки (макс. 10)</div>"""
+        } else {
+            customList.mapIndexed { i, file ->
+                """
+                <div class="app-item" style="margin-bottom:6px;">
+                    <span>🖼 Обои #${i + 1}</span>
+                    <form action="/delete-custom-random" method="POST" style="margin:0;">
+                        <input type="hidden" name="fileName" value="${escapeJs(file.name)}">
+                        <button type="submit" class="mini-btn del">Удалить</button>
+                    </form>
+                </div>
+                """.trimIndent()
+            }.joinToString("")
+        }
+
+        val uploadCustomRandomForm = if (customList.size < 10) {
+            """
+            <form action="/upload-custom-random" method="POST" enctype="multipart/form-data">
+                <label class="file-box">
+                    <input type="file" name="customWallpaper" accept="image/*" required style="width:100%;color:#fff;">
+                </label>
+                <button class="btn secondary" type="submit">➕ Добавить в коллекцию (${customList.size}/10)</button>
+            </form>
+            """.trimIndent()
+        } else {
+            """<div style="color:#30d158;font-size:13px;margin-bottom:10px;">✅ Загружен максимум (10 из 10)</div>"""
+        }
+
+        val useCustomRandomBtn = if (customList.isNotEmpty()) {
+            """
+            <form action="/use-custom-random" method="POST" style="margin-top:10px;">
+                <button class="btn purple" type="submit">🔀 Включить свои случайные обои</button>
+            </form>
+            """.trimIndent()
+        } else ""
+
+        val intervalCardSection = if (isRandomMode) {
+            """
+            <div style="margin-top:14px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">
+                <p class="card-title" style="margin-bottom:8px;">⏱ Интервал автосмены обоев</p>
+                <select name="wallpaperIntervalMin">$intervalOptions</select>
+            </div>
+            """.trimIndent()
+        } else ""
 
         val folderAppCheckboxes = apps.joinToString("") { app ->
             """<label class="chk-row"><input type="checkbox" name="folderApps" value="${escapeJs(app.packageName)}"> <span>${escapeJs(app.name)}</span></label>"""
@@ -208,10 +288,10 @@ class WebConfigServer(
             """.trimIndent()
         } else ""
 
-        val resetWpBtn = if (hasCustomWp) {
+        val resetWpBtn = if (cfg.wallpaperMode != WP_MODE_THEME) {
             """
             <form action="/reset-wallpaper" method="POST" style="margin-top:10px;">
-                <button class="btn danger" type="submit">🗑 Удалить свои обои (вернуть градиент)</button>
+                <button class="btn danger" type="submit">🗑 Сбросить на встроенный градиент</button>
             </form>
             """.trimIndent()
         } else ""
@@ -238,6 +318,7 @@ class WebConfigServer(
                 .badge { background: rgba(10, 132, 255, 0.2); color: #64b5f6; padding: 5px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
                 .card { background: #171720; border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
                 .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: #8e8e93; margin: 0 0 14px; font-weight: 600; }
+                .mode-pill { display: inline-block; background: #232330; color: #8ab4f8; padding: 6px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
                 input[type="text"], select {
                     width: 100%; padding: 13px 14px; border-radius: 12px;
                     border: 1px solid rgba(255,255,255,0.1); background: #232330; color: #fff;
@@ -286,7 +367,7 @@ class WebConfigServer(
             $toastHtml
             <div class="header">
                 <h1>MacTV Control</h1>
-                <span class="badge">v2.5 Online</span>
+                <span class="badge">v2.6 Online</span>
             </div>
 
             <div class="card">
@@ -301,14 +382,23 @@ class WebConfigServer(
 
             <div class="card">
                 <p class="card-title">🖼 Обои на телевизоре</p>
+                <div class="mode-pill">Сейчас: $wpModeLabel</div>
+
+                <form action="/random-wallpaper" method="POST" style="margin-bottom:14px;">
+                    <button class="btn purple" style="margin-top:0;" type="submit">🎲 Случайные обои из интернета</button>
+                </form>
+
+                <p class="card-title" style="margin-top:14px;">📁 Свои случайные обои (${customList.size} из 10)</p>
+                $customWpListHtml
+                $uploadCustomRandomForm
+                $useCustomRandomBtn
+
+                <p class="card-title" style="margin-top:18px;">🖼 Одна постоянная картинка</p>
                 <form action="/wallpaper" method="POST" enctype="multipart/form-data">
                     <label class="file-box">
                         <input type="file" name="wallpaper" accept="image/*" required style="width:100%;color:#fff;">
                     </label>
-                    <button class="btn" type="submit">Загрузить свои обои</button>
-                </form>
-                <form action="/random-wallpaper" method="POST">
-                    <button class="btn purple" type="submit">🎲 Случайные красивые обои (HD)</button>
+                    <button class="btn" type="submit">Поставить одну картинку</button>
                 </form>
                 $resetWpBtn
             </div>
@@ -350,6 +440,8 @@ class WebConfigServer(
                         <span>Подписи под иконками</span>
                         <span class="switch"><input type="checkbox" name="showDockLabels" ${if (cfg.showDockLabels) "checked" else ""}><span class="slider-sw"></span></span>
                     </label>
+
+                    $intervalCardSection
                 </div>
 
                 <div class="card">
