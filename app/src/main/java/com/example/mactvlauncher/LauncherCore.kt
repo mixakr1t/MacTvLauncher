@@ -14,6 +14,8 @@ import android.media.tv.TvInputManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
@@ -37,6 +39,7 @@ const val WP_MODE_INTERNET_RANDOM = "internet_random"
 const val WP_MODE_CUSTOM_RANDOM = "custom_random"
 
 val WALLPAPER_INTERVALS = listOf(0, 1, 5, 15, 30, 60, 360, 1440)
+val AMBIENT_TIMEOUTS = listOf(0, 1, 3, 5, 10)
 
 fun formatWallpaperInterval(min: Int): String = when (min) {
     0 -> "Выкл (вручную)"
@@ -47,6 +50,12 @@ fun formatWallpaperInterval(min: Int): String = when (min) {
     60 -> "1 час"
     360 -> "6 часов"
     1440 -> "24 часа"
+    else -> "$min мин"
+}
+
+fun formatAmbientTimeout(min: Int): String = when (min) {
+    0 -> "Выкл"
+    1 -> "1 мин"
     else -> "$min мин"
 }
 
@@ -79,11 +88,14 @@ data class TvSourceItem(
 data class LauncherConfig(
     val dockPackages: List<String>,
     val folders: List<DockFolder>,
+    val customNames: Map<String, String>,
     val allAppsOrder: List<String>,
     val hiddenPackages: List<String>,
     val city: String,
     val fastMode: Boolean,
     val alwaysOnServer: Boolean,
+    val nightDimming: Boolean,
+    val ambientTimeoutMin: Int,
     val autoLaunchPackage: String,
     val showWeather: Boolean,
     val showClock: Boolean,
@@ -114,15 +126,19 @@ class LauncherPrefs(private val context: Context) {
         val hiddenList = if (hiddenRaw.isBlank()) emptyList() else hiddenRaw.split(",").filter { it.isNotBlank() }
 
         val folders = parseFolders(prefs.getString("folders_json", "[]") ?: "[]")
+        val customNames = parseCustomNames(prefs.getString("custom_names_json", "{}") ?: "{}")
 
         return LauncherConfig(
             dockPackages = dockList,
             folders = folders,
+            customNames = customNames,
             allAppsOrder = orderList,
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
             fastMode = prefs.getBoolean("fast_mode", false),
             alwaysOnServer = prefs.getBoolean("always_on_server", false),
+            nightDimming = prefs.getBoolean("night_dimming", false),
+            ambientTimeoutMin = prefs.getInt("ambient_timeout_min", 0),
             autoLaunchPackage = prefs.getString("auto_launch_pkg", "") ?: "",
             showWeather = prefs.getBoolean("show_weather", true),
             showClock = prefs.getBoolean("show_clock", true),
@@ -138,6 +154,37 @@ class LauncherPrefs(private val context: Context) {
             currentCustomWallpaper = prefs.getString("wp_custom_current", "") ?: "",
             wallpaperVersion = prefs.getLong("wp_ver", 0L)
         )
+    }
+
+    private fun parseCustomNames(raw: String): Map<String, String> {
+        return try {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k).trim()
+                if (v.isNotBlank()) map[k] = v
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun serializeCustomNames(map: Map<String, String>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) ->
+            if (v.isNotBlank()) obj.put(k, v.trim())
+        }
+        return obj.toString()
+    }
+
+    fun setCustomAppName(pkg: String, newName: String) {
+        val map = load().customNames.toMutableMap()
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) map.remove(pkg) else map[pkg] = trimmed
+        prefs.edit().putString("custom_names_json", serializeCustomNames(map)).apply()
     }
 
     private fun parseFolders(raw: String): List<DockFolder> {
@@ -207,6 +254,14 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveAlwaysOnServer(enabled: Boolean) {
         prefs.edit().putBoolean("always_on_server", enabled).apply()
+    }
+
+    fun saveNightDimming(enabled: Boolean) {
+        prefs.edit().putBoolean("night_dimming", enabled).apply()
+    }
+
+    fun saveAmbientTimeoutMin(minutes: Int) {
+        prefs.edit().putInt("ambient_timeout_min", minutes).apply()
     }
 
     fun saveAutoLaunchPackage(pkg: String) {
@@ -343,11 +398,14 @@ class LauncherPrefs(private val context: Context) {
         return JSONObject().apply {
             put("dock", c.dockPackages.joinToString(","))
             put("folders_json", serializeFolders(c.folders))
+            put("custom_names_json", serializeCustomNames(c.customNames))
             put("apps_order", c.allAppsOrder.joinToString(","))
             put("hidden", c.hiddenPackages.joinToString(","))
             put("city", c.city)
             put("fast_mode", c.fastMode)
             put("always_on_server", c.alwaysOnServer)
+            put("night_dimming", c.nightDimming)
+            put("ambient_timeout_min", c.ambientTimeoutMin)
             put("auto_launch_pkg", c.autoLaunchPackage)
             put("show_weather", c.showWeather)
             put("show_clock", c.showClock)
@@ -369,11 +427,14 @@ class LauncherPrefs(private val context: Context) {
             prefs.edit().apply {
                 if (j.has("dock")) putString("dock", j.optString("dock"))
                 if (j.has("folders_json")) putString("folders_json", j.optString("folders_json", "[]"))
+                if (j.has("custom_names_json")) putString("custom_names_json", j.optString("custom_names_json", "{}"))
                 if (j.has("apps_order")) putString("apps_order", j.optString("apps_order"))
                 if (j.has("hidden")) putString("hidden", j.optString("hidden"))
                 if (j.has("city")) putString("city", j.optString("city", "Санкт-Петербург"))
                 if (j.has("fast_mode")) putBoolean("fast_mode", j.optBoolean("fast_mode"))
                 if (j.has("always_on_server")) putBoolean("always_on_server", j.optBoolean("always_on_server"))
+                if (j.has("night_dimming")) putBoolean("night_dimming", j.optBoolean("night_dimming"))
+                if (j.has("ambient_timeout_min")) putInt("ambient_timeout_min", j.optInt("ambient_timeout_min", 0))
                 if (j.has("auto_launch_pkg")) putString("auto_launch_pkg", j.optString("auto_launch_pkg"))
                 if (j.has("show_weather")) putBoolean("show_weather", j.optBoolean("show_weather", true))
                 if (j.has("show_clock")) putBoolean("show_clock", j.optBoolean("show_clock", true))
@@ -412,7 +473,7 @@ private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
             instanceFollowRedirects = false
             connectTimeout = 10000
             readTimeout = 12000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/2.6")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/2.9")
         }
         val code = conn.responseCode
         if (code in 300..399) {
@@ -555,7 +616,34 @@ fun getSystemStatsText(context: Context): String {
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
         else -> "Онлайн"
     }
-    return "⚡ $net • ОЗУ ${usedMb}/${totalMb} МБ"
+    val vpnActive = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    val vpnBadge = if (vpnActive) " • 🔒 VPN" else ""
+    return "⚡ $net$vpnBadge • ОЗУ ${usedMb}/${totalMb} МБ"
+}
+
+fun cleanRamMemory(context: Context): Int {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    val before = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.availMem
+    System.gc()
+    Runtime.getRuntime().gc()
+    val after = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.availMem
+    return ((after - before) / (1024 * 1024)).toInt().coerceAtLeast(0)
+}
+
+fun getStorageStats(): Triple<Double, Double, Int> {
+    return try {
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val totalBytes = stat.totalBytes.toDouble()
+        val availBytes = stat.availableBytes.toDouble()
+        val usedBytes = (totalBytes - availBytes).coerceAtLeast(0.0)
+        val gb = 1024.0 * 1024.0 * 1024.0
+        val freeGb = availBytes / gb
+        val totalGb = totalBytes / gb
+        val pct = if (totalBytes > 0) ((usedBytes / totalBytes) * 100).toInt().coerceIn(0, 100) else 0
+        Triple(freeGb, totalGb, pct)
+    } catch (_: Exception) {
+        Triple(0.0, 0.0, 0)
+    }
 }
 
 private fun drawableToBitmap(drawable: Drawable): Bitmap {
@@ -574,7 +662,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/2.6")
+        setRequestProperty("User-Agent", "MacTvLauncher/2.9")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
