@@ -28,9 +28,7 @@ class MacTvRemoteService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        if (LauncherPrefs(applicationContext).load().alwaysOnServer) {
-            WebServerManager.start(applicationContext)
-        }
+        WebServerForegroundService.start(applicationContext)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
