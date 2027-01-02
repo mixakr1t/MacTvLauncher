@@ -631,7 +631,6 @@ fun buildStyledTvOverlayCard(context: Context, rawText: String): View {
 
     val textCol = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        maxWidth = (context.resources.displayMetrics.widthPixels * 0.65f).toInt()
     }
 
     val header = TextView(context).apply {
