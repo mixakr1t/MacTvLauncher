@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
 import android.net.ConnectivityManager
@@ -21,11 +22,14 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
@@ -50,6 +54,7 @@ const val WP_MODE_CUSTOM_RANDOM = "custom_random"
 
 val WALLPAPER_INTERVALS = listOf(0, 1, 5, 15, 30, 60, 360, 1440)
 val AMBIENT_TIMEOUTS = listOf(0, 1, 3, 5, 10)
+val WIDGET_STYLE_NAMES = listOf("macOS Glass", "Неон", "Минимализм", "Светлый Frost")
 
 fun formatWallpaperInterval(min: Int): String = when (min) {
     0 -> "Выкл (вручную)"
@@ -81,6 +86,14 @@ data class DockFolder(
     val packages: List<String>
 )
 
+data class CustomWidget(
+    val id: String,
+    val icon: String,
+    val title: String,
+    val subtitle: String,
+    val accentHex: String = "#0A84FF"
+)
+
 data class WeatherData(
     val temp: String,
     val condition: String,
@@ -99,6 +112,7 @@ data class LauncherConfig(
     val dockPackages: List<String>,
     val folders: List<DockFolder>,
     val customNames: Map<String, String>,
+    val customWidgets: List<CustomWidget>,
     val allAppsOrder: List<String>,
     val hiddenPackages: List<String>,
     val city: String,
@@ -111,9 +125,11 @@ data class LauncherConfig(
     val showClock: Boolean,
     val showSeconds: Boolean,
     val showSystemWidget: Boolean,
+    val showStorageWidget: Boolean,
     val showDockLabels: Boolean,
     val dockAlpha: Float,
     val themeIndex: Int,
+    val widgetStyleIndex: Int,
     val iconSizeDp: Int,
     val maxDockApps: Int,
     val wallpaperMode: String,
@@ -137,11 +153,13 @@ class LauncherPrefs(private val context: Context) {
 
         val folders = parseFolders(prefs.getString("folders_json", "[]") ?: "[]")
         val customNames = parseCustomNames(prefs.getString("custom_names_json", "{}") ?: "{}")
+        val customWidgets = parseCustomWidgets(prefs.getString("custom_widgets_json", "[]") ?: "[]")
 
         return LauncherConfig(
             dockPackages = dockList,
             folders = folders,
             customNames = customNames,
+            customWidgets = customWidgets,
             allAppsOrder = orderList,
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
@@ -154,9 +172,11 @@ class LauncherPrefs(private val context: Context) {
             showClock = prefs.getBoolean("show_clock", true),
             showSeconds = prefs.getBoolean("show_seconds", false),
             showSystemWidget = prefs.getBoolean("show_sys_widget", true),
+            showStorageWidget = prefs.getBoolean("show_storage_widget", false),
             showDockLabels = prefs.getBoolean("show_dock_labels", false),
             dockAlpha = prefs.getFloat("dock_alpha", 0.55f).coerceIn(0.15f, 0.95f),
             themeIndex = prefs.getInt("theme_idx", 0).coerceIn(0, 4),
+            widgetStyleIndex = prefs.getInt("widget_style_idx", 0).coerceIn(0, WIDGET_STYLE_NAMES.lastIndex),
             iconSizeDp = prefs.getInt("icon_size", 56).coerceIn(40, 96),
             maxDockApps = prefs.getInt("max_dock", 7).coerceIn(3, 10),
             wallpaperMode = prefs.getString("wp_mode", WP_MODE_THEME) ?: WP_MODE_THEME,
@@ -164,6 +184,85 @@ class LauncherPrefs(private val context: Context) {
             currentCustomWallpaper = prefs.getString("wp_custom_current", "") ?: "",
             wallpaperVersion = prefs.getLong("wp_ver", 0L)
         )
+    }
+
+    private fun parseCustomWidgets(raw: String): List<CustomWidget> {
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<CustomWidget>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                result.add(
+                    CustomWidget(
+                        id = obj.optString("id", "w_$i"),
+                        icon = obj.optString("icon", "✨"),
+                        title = obj.optString("title", "Виджет"),
+                        subtitle = obj.optString("subtitle", ""),
+                        accentHex = obj.optString("accentHex", "#0A84FF")
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun serializeCustomWidgets(widgets: List<CustomWidget>): String {
+        val arr = JSONArray()
+        widgets.forEach { w ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", w.id)
+                    put("icon", w.icon)
+                    put("title", w.title)
+                    put("subtitle", w.subtitle)
+                    put("accentHex", w.accentHex)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    fun saveCustomWidgets(widgets: List<CustomWidget>) {
+        prefs.edit().putString("custom_widgets_json", serializeCustomWidgets(widgets)).apply()
+    }
+
+    fun importCustomWidgetFromJson(jsonStr: String): Boolean {
+        return try {
+            val trimmed = jsonStr.trim()
+            val current = load().customWidgets.toMutableList()
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    current.add(
+                        CustomWidget(
+                            id = "w_${System.currentTimeMillis()}_$i",
+                            icon = o.optString("icon", "✨").ifBlank { "✨" },
+                            title = o.optString("title", "Виджет").ifBlank { "Виджет" },
+                            subtitle = o.optString("subtitle", ""),
+                            accentHex = o.optString("accentHex", "#0A84FF").ifBlank { "#0A84FF" }
+                        )
+                    )
+                }
+            } else {
+                val o = JSONObject(trimmed)
+                current.add(
+                    CustomWidget(
+                        id = "w_${System.currentTimeMillis()}",
+                        icon = o.optString("icon", "✨").ifBlank { "✨" },
+                        title = o.optString("title", "Виджет").ifBlank { "Виджет" },
+                        subtitle = o.optString("subtitle", ""),
+                        accentHex = o.optString("accentHex", "#0A84FF").ifBlank { "#0A84FF" }
+                    )
+                )
+            }
+            saveCustomWidgets(current.takeLast(6))
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun parseCustomNames(raw: String): Map<String, String> {
@@ -294,6 +393,10 @@ class LauncherPrefs(private val context: Context) {
         prefs.edit().putBoolean("show_sys_widget", show).apply()
     }
 
+    fun saveShowStorageWidget(show: Boolean) {
+        prefs.edit().putBoolean("show_storage_widget", show).apply()
+    }
+
     fun saveShowDockLabels(show: Boolean) {
         prefs.edit().putBoolean("show_dock_labels", show).apply()
     }
@@ -304,6 +407,10 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveThemeIndex(index: Int) {
         prefs.edit().putInt("theme_idx", index.coerceIn(0, 4)).apply()
+    }
+
+    fun saveWidgetStyleIndex(index: Int) {
+        prefs.edit().putInt("widget_style_idx", index.coerceIn(0, WIDGET_STYLE_NAMES.lastIndex)).apply()
     }
 
     fun saveIconSize(size: Int) {
@@ -409,6 +516,7 @@ class LauncherPrefs(private val context: Context) {
             put("dock", c.dockPackages.joinToString(","))
             put("folders_json", serializeFolders(c.folders))
             put("custom_names_json", serializeCustomNames(c.customNames))
+            put("custom_widgets_json", serializeCustomWidgets(c.customWidgets))
             put("apps_order", c.allAppsOrder.joinToString(","))
             put("hidden", c.hiddenPackages.joinToString(","))
             put("city", c.city)
@@ -421,9 +529,11 @@ class LauncherPrefs(private val context: Context) {
             put("show_clock", c.showClock)
             put("show_seconds", c.showSeconds)
             put("show_sys_widget", c.showSystemWidget)
+            put("show_storage_widget", c.showStorageWidget)
             put("show_dock_labels", c.showDockLabels)
             put("dock_alpha", c.dockAlpha.toDouble())
             put("theme_idx", c.themeIndex)
+            put("widget_style_idx", c.widgetStyleIndex)
             put("icon_size", c.iconSizeDp)
             put("max_dock", c.maxDockApps)
             put("wp_mode", c.wallpaperMode)
@@ -438,6 +548,7 @@ class LauncherPrefs(private val context: Context) {
                 if (j.has("dock")) putString("dock", j.optString("dock"))
                 if (j.has("folders_json")) putString("folders_json", j.optString("folders_json", "[]"))
                 if (j.has("custom_names_json")) putString("custom_names_json", j.optString("custom_names_json", "{}"))
+                if (j.has("custom_widgets_json")) putString("custom_widgets_json", j.optString("custom_widgets_json", "[]"))
                 if (j.has("apps_order")) putString("apps_order", j.optString("apps_order"))
                 if (j.has("hidden")) putString("hidden", j.optString("hidden"))
                 if (j.has("city")) putString("city", j.optString("city", "Санкт-Петербург"))
@@ -450,9 +561,11 @@ class LauncherPrefs(private val context: Context) {
                 if (j.has("show_clock")) putBoolean("show_clock", j.optBoolean("show_clock", true))
                 if (j.has("show_seconds")) putBoolean("show_seconds", j.optBoolean("show_seconds", false))
                 if (j.has("show_sys_widget")) putBoolean("show_sys_widget", j.optBoolean("show_sys_widget", true))
+                if (j.has("show_storage_widget")) putBoolean("show_storage_widget", j.optBoolean("show_storage_widget", false))
                 if (j.has("show_dock_labels")) putBoolean("show_dock_labels", j.optBoolean("show_dock_labels", false))
                 if (j.has("dock_alpha")) putFloat("dock_alpha", j.optDouble("dock_alpha", 0.55).toFloat())
                 if (j.has("theme_idx")) putInt("theme_idx", j.optInt("theme_idx", 0))
+                if (j.has("widget_style_idx")) putInt("widget_style_idx", j.optInt("widget_style_idx", 0))
                 if (j.has("icon_size")) putInt("icon_size", j.optInt("icon_size", 56))
                 if (j.has("max_dock")) putInt("max_dock", j.optInt("max_dock", 7))
                 if (j.has("wp_mode")) putString("wp_mode", j.optString("wp_mode", WP_MODE_THEME))
@@ -463,6 +576,86 @@ class LauncherPrefs(private val context: Context) {
             false
         }
     }
+}
+
+fun dispatchPlayPauseRobust(context: Context) {
+    Thread {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@Thread
+            val downTime = SystemClock.uptimeMillis()
+            val downEvent = KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0)
+            am.dispatchMediaKeyEvent(downEvent)
+            Thread.sleep(50)
+            val upTime = SystemClock.uptimeMillis()
+            val upEvent = KeyEvent(downTime, upTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0)
+            am.dispatchMediaKeyEvent(upEvent)
+        } catch (_: Exception) {}
+    }.start()
+}
+
+fun buildStyledTvOverlayCard(context: Context, rawText: String): View {
+    val density = context.resources.displayMetrics.density
+    val cleanText = rawText.removePrefix("📩 ").trim()
+    val isUserMsg = rawText.startsWith("📩 ")
+
+    val root = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        val padH = (34 * density).toInt()
+        val padV = (24 * density).toInt()
+        setPadding(padH, padV, padH, padV)
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor("#F5171924"), Color.parseColor("#F510111A"))
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 28 * density
+            setStroke((1.5f * density).toInt(), Color.parseColor("#44FFFFFF"))
+        }
+        elevation = 24 * density
+    }
+
+    val iconBadge = TextView(context).apply {
+        text = if (isUserMsg) "💬" else "⚡"
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+        gravity = Gravity.CENTER
+        val size = (58 * density).toInt()
+        layoutParams = LinearLayout.LayoutParams(size, size).apply {
+            marginEnd = (20 * density).toInt()
+        }
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#330A84FF"))
+        }
+    }
+
+    val textCol = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        maxWidth = (context.resources.displayMetrics.widthPixels * 0.65f).toInt()
+    }
+
+    val header = TextView(context).apply {
+        text = if (isUserMsg) "СООБЩЕНИЕ С ТЕЛЕФОНА" else "MACTV LAUNCHER"
+        setTextColor(Color.parseColor("#FF64B5F6"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = Typeface.DEFAULT_BOLD
+        letterSpacing = 0.12f
+    }
+
+    val body = TextView(context).apply {
+        text = cleanText
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+        typeface = Typeface.DEFAULT_BOLD
+        maxWidth = (context.resources.displayMetrics.widthPixels * 0.65f).toInt()
+        setPadding(0, (4 * density).toInt(), 0, 0)
+    }
+
+    textCol.addView(header)
+    textCol.addView(body)
+    root.addView(iconBadge)
+    root.addView(textCol)
+    return root
 }
 
 private var directOverlayView: View? = null
@@ -477,28 +670,7 @@ fun showBigOverlayDirect(context: Context, text: String, durationMs: Long = 5000
         directOverlayView?.let { runCatching { wm.removeView(it) } }
         directOverlayView = null
 
-        val density = context.resources.displayMetrics.density
-        val padH = (48 * density).toInt()
-        val padV = (30 * density).toInt()
-
-        val bg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 28 * density
-            setColor(Color.parseColor("#F012121C"))
-            setStroke((3 * density).toInt(), Color.parseColor("#CC0A84FF"))
-        }
-
-        val tv = TextView(context).apply {
-            this.text = text
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = bg
-            setPadding(padH, padV, padH, padV)
-            maxWidth = (context.resources.displayMetrics.widthPixels * 0.84f).toInt()
-        }
-
+        val card = buildStyledTvOverlayCard(context, text)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -511,11 +683,19 @@ fun showBigOverlayDirect(context: Context, text: String, durationMs: Long = 5000
             gravity = Gravity.CENTER
         }
 
-        wm.addView(tv, params)
-        directOverlayView = tv
+        card.alpha = 0f
+        card.scaleX = 0.9f
+        card.scaleY = 0.9f
+        wm.addView(card, params)
+        directOverlayView = card
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(240).start()
+
         val r = Runnable {
-            directOverlayView?.let { runCatching { wm.removeView(it) } }
-            directOverlayView = null
+            val v = directOverlayView ?: return@Runnable
+            v.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(220).withEndAction {
+                directOverlayView?.let { runCatching { wm.removeView(it) } }
+                directOverlayView = null
+            }.start()
         }
         directOverlayRunnable = r
         directOverlayHandler.postDelayed(r, durationMs)
