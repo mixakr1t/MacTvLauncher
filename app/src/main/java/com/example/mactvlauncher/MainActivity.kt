@@ -1,5 +1,9 @@
 package com.example.mactvlauncher
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.BitmapFactory
 import android.media.tv.TvInputInfo
 import android.os.Bundle
@@ -212,7 +216,7 @@ fun MacTvLauncherApp() {
     }
 
     LaunchedEffect(Unit) {
-        rawApps = loadInstalledApps(context)
+        rawApps = withContext(Dispatchers.IO) { loadInstalledApps(context) }
         tvSources = loadTvSources(context)
         if (config.dockPackages.isEmpty() && rawApps.isNotEmpty()) {
             val defaultDock = rawApps.take(5).map { it.packageName }
@@ -223,6 +227,38 @@ fun MacTvLauncherApp() {
             MainActivity.hasAutoLaunched = true
             delay(1500)
             launchApp(context, config.autoLaunchPackage)
+        }
+    }
+
+    // Автоматически обновляем список приложений при установке или удалении любой программы
+    DisposableEffect(Unit) {
+        val pkgReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                scope.launch {
+                    val fresh = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+                    rawApps = fresh
+                    WebServerManager.cachedApps = fresh
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+            addDataScheme("package")
+        }
+        runCatching { context.registerReceiver(pkgReceiver, filter) }
+        onDispose {
+            runCatching { context.unregisterReceiver(pkgReceiver) }
+        }
+    }
+
+    LaunchedEffect(showAllApps) {
+        if (showAllApps) {
+            val fresh = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+            rawApps = fresh
+            WebServerManager.cachedApps = fresh
         }
     }
 
@@ -514,7 +550,6 @@ fun MacTvLauncherApp() {
                 }
             }
 
-            // Ряд пользовательских виджетов (созданных/загруженных через веб-интерфейс)
             if (config.customWidgets.isNotEmpty()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
