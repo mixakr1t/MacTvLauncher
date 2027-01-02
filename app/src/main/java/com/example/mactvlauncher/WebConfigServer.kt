@@ -38,10 +38,9 @@ object WebServerManager {
             context = appCtx,
             prefs = prefs,
             allAppsProvider = {
-                if (cachedApps.isEmpty()) {
-                    cachedApps = loadInstalledApps(appCtx)
-                }
-                cachedApps
+                val fresh = loadInstalledApps(appCtx)
+                cachedApps = fresh
+                fresh
             },
             onConfigUpdated = { onConfigUpdatedCallback?.invoke() },
             onInstallApk = { file ->
@@ -393,6 +392,9 @@ class WebConfigServer(
             val custom = cfg.customNames[app.packageName]
             if (!custom.isNullOrBlank()) app.copy(name = custom) else app
         }
+        val installedPkgSet = apps.map { it.packageName }.toSet()
+        val validDockPkgs = cfg.dockPackages.filter { it.startsWith(FOLDER_PREFIX) || installedPkgSet.contains(it) }
+
         val alphaPct = (cfg.dockAlpha * 100).toInt()
         val customList = prefs.listCustomWallpapers()
         val isRandomMode = cfg.wallpaperMode == WP_MODE_INTERNET_RANDOM || cfg.wallpaperMode == WP_MODE_CUSTOM_RANDOM
@@ -410,7 +412,7 @@ class WebConfigServer(
         val sleepStatusText = if (sleepLeft > 0) "Осталось: ~$sleepLeft мин" else "Выключен"
 
         val quickLaunchHtml = buildString {
-            val dockAppItems = cfg.dockPackages
+            val dockAppItems = validDockPkgs
                 .filterNot { it.startsWith(FOLDER_PREFIX) }
                 .mapNotNull { pkg -> apps.find { it.packageName == pkg } }
             val listToShow = if (dockAppItems.isNotEmpty()) dockAppItems else apps.take(6)
@@ -428,7 +430,7 @@ class WebConfigServer(
             }
         }.joinToString(",")
 
-        val dockJs = cfg.dockPackages.joinToString(",") { pkg -> """"${escapeJs(pkg)}"""" }
+        val dockJs = validDockPkgs.joinToString(",") { pkg -> """"${escapeJs(pkg)}"""" }
 
         val appSelectOptions = apps.joinToString("") { app ->
             """<option value="${escapeJs(app.packageName)}">${escapeJs(app.name)}</option>"""
