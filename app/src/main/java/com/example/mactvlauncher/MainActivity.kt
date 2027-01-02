@@ -173,7 +173,6 @@ fun MacTvLauncherApp() {
     var serverStatus by remember { mutableStateOf("🟢 Сервер готов") }
     var isLoadingWallpaper by remember { mutableStateOf(false) }
 
-    // Ambient Mode (экранная заставка)
     var lastInteractionMs by remember { mutableStateOf(System.currentTimeMillis()) }
     var isAmbientMode by remember { mutableStateOf(false) }
 
@@ -243,7 +242,6 @@ fun MacTvLauncherApp() {
         }
     }
 
-    // Проверка бездействия для экранной заставки
     LaunchedEffect(config.ambientTimeoutMin, homeInteractive, isDockReorderMode) {
         if (config.ambientTimeoutMin > 0 && homeInteractive && !isDockReorderMode) {
             val timeoutMs = config.ambientTimeoutMin * 60_000L
@@ -397,7 +395,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // Ночное затемнение обоев (22:00 - 07:00)
         if (config.nightDimming && isNightTime) {
             Box(
                 modifier = Modifier
@@ -406,7 +403,6 @@ fun MacTvLauncherApp() {
             )
         }
 
-        // РЕЖИМ ЗАСТАВКИ (Ambient Mode)
         if (isAmbientMode) {
             Box(
                 modifier = Modifier
@@ -835,9 +831,15 @@ fun MacTvLauncherApp() {
                     if (!isLoadingWallpaper) {
                         isLoadingWallpaper = true
                         scope.launch {
-                            downloadRandomWallpaper(prefs)
-                            config = prefs.load()
-                            isLoadingWallpaper = false
+                            try {
+                                val ok = downloadRandomWallpaper(prefs)
+                                config = prefs.load()
+                                if (!ok) {
+                                    WebServerManager.showTvNotification(context, "❌ Не удалось загрузить обои")
+                                }
+                            } finally {
+                                isLoadingWallpaper = false
+                            }
                         }
                     }
                 },
@@ -1373,7 +1375,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v2.9", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v3.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
