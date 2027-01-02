@@ -168,6 +168,7 @@ fun MacTvLauncherApp() {
     var tvSources by remember { mutableStateOf<List<TvSourceItem>>(emptyList()) }
     var weather by remember { mutableStateOf(WeatherData("...", "Обновление", "🌤", config.city)) }
     var systemText by remember { mutableStateOf("") }
+    var storageWidgetText by remember { mutableStateOf("") }
     var ramToastText by remember { mutableStateOf<String?>(null) }
     var currentTime by remember { mutableStateOf("") }
     var currentDate by remember { mutableStateOf("") }
@@ -257,9 +258,15 @@ fun MacTvLauncherApp() {
         }
     }
 
-    LaunchedEffect(config.showSystemWidget) {
-        while (config.showSystemWidget) {
-            systemText = getSystemStatsText(context)
+    LaunchedEffect(config.showSystemWidget, config.showStorageWidget) {
+        while (config.showSystemWidget || config.showStorageWidget) {
+            if (config.showSystemWidget) {
+                systemText = getSystemStatsText(context)
+            }
+            if (config.showStorageWidget) {
+                val (freeGb, totalGb, _) = getStorageStats()
+                storageWidgetText = String.format(Locale.US, "💾 %.1f / %.1f ГБ", freeGb, totalGb)
+            }
             delay(5000)
         }
     }
@@ -366,6 +373,8 @@ fun MacTvLauncherApp() {
     }
 
     val isNightTime = currentHour >= 22 || currentHour < 7
+    val primaryTextColor = if (config.widgetStyleIndex == 3) Color(0xFF14141C) else Color.White
+    val secondaryTextColor = if (config.widgetStyleIndex == 3) Color(0xBB14141C) else Color(0xCCFFFFFF)
 
     Box(
         modifier = Modifier
@@ -429,68 +438,112 @@ fun MacTvLauncherApp() {
             return@Box
         }
 
-        // 2. Верхняя панель
-        Row(
+        // 2. Верхняя панель и кастомные виджеты
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 36.dp, vertical = 28.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (config.showWeather) {
-                    WeatherCardWidget(weather = weather, alpha = config.dockAlpha)
-                }
-                if (config.showClock) {
-                    GlassWidget(alpha = config.dockAlpha) {
-                        Column {
-                            Text(currentTime, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                            Text(currentDate, color = Color(0xCCFFFFFF), fontSize = 13.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (config.showWeather) {
+                        WeatherCardWidget(weather = weather, alpha = config.dockAlpha, styleIdx = config.widgetStyleIndex)
+                    }
+                    if (config.showClock) {
+                        StyledWidgetCard(alpha = config.dockAlpha, styleIdx = config.widgetStyleIndex) {
+                            Column {
+                                Text(currentTime, color = primaryTextColor, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                Text(currentDate, color = secondaryTextColor, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                    if (config.showSystemWidget && systemText.isNotBlank()) {
+                        ClickableSystemWidget(
+                            text = ramToastText ?: systemText,
+                            alpha = config.dockAlpha,
+                            styleIdx = config.widgetStyleIndex,
+                            enabled = homeInteractive && !isDockReorderMode,
+                            onClick = {
+                                scope.launch {
+                                    ramToastText = "⏳ Ускоряю..."
+                                    val (freed, _) = withContext(Dispatchers.IO) { cleanRamMemory(context) }
+                                    systemText = getSystemStatsText(context)
+                                    ramToastText = if (freed > 0) "🚀 Освобождено ~$freed МБ ОЗУ" else "🚀 Фоновые процессы очищены"
+                                    delay(2500)
+                                    ramToastText = null
+                                }
+                            }
+                        )
+                    }
+                    if (config.showStorageWidget && storageWidgetText.isNotBlank()) {
+                        StyledWidgetCard(alpha = config.dockAlpha, styleIdx = config.widgetStyleIndex) {
+                            Text(storageWidgetText, color = primaryTextColor, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
-                if (config.showSystemWidget && systemText.isNotBlank()) {
-                    ClickableSystemWidget(
-                        text = ramToastText ?: systemText,
-                        alpha = config.dockAlpha,
+
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TopPillButton(
+                        text = "📺 HDMI",
                         enabled = homeInteractive && !isDockReorderMode,
+                        fastMode = config.fastMode,
                         onClick = {
-                            scope.launch {
-                                ramToastText = "⏳ Ускоряю..."
-                                val (freed, _) = withContext(Dispatchers.IO) { cleanRamMemory(context) }
-                                systemText = getSystemStatsText(context)
-                                ramToastText = if (freed > 0) "🚀 Освобождено ~$freed МБ ОЗУ" else "🚀 Фоновые процессы очищены"
-                                delay(2500)
-                                ramToastText = null
-                            }
+                            tvSources = loadTvSources(context)
+                            showSources = true
                         }
                     )
+
+                    DockIconButton(
+                        boxSizeDp = 54,
+                        fastMode = config.fastMode,
+                        enabled = homeInteractive && !isDockReorderMode,
+                        onClick = { showSettings = true }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Настройки",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                TopPillButton(
-                    text = "📺 HDMI",
-                    enabled = homeInteractive && !isDockReorderMode,
-                    fastMode = config.fastMode,
-                    onClick = {
-                        tvSources = loadTvSources(context)
-                        showSources = true
-                    }
-                )
-
-                DockIconButton(
-                    boxSizeDp = 54,
-                    fastMode = config.fastMode,
-                    enabled = homeInteractive && !isDockReorderMode,
-                    onClick = { showSettings = true }
+            // Ряд пользовательских виджетов (созданных/загруженных через веб-интерфейс)
+            if (config.customWidgets.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "Настройки",
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    config.customWidgets.forEach { w ->
+                        val accentColor = remember(w.accentHex) {
+                            runCatching { Color(android.graphics.Color.parseColor(w.accentHex)) }
+                                .getOrDefault(Color(0xFF0A84FF))
+                        }
+                        StyledWidgetCard(
+                            alpha = config.dockAlpha,
+                            styleIdx = config.widgetStyleIndex,
+                            accentColor = accentColor
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(w.icon, fontSize = 24.sp)
+                                Column {
+                                    Text(w.title, color = primaryTextColor, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    if (w.subtitle.isNotBlank()) {
+                                        Text(w.subtitle, color = secondaryTextColor, fontSize = 13.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -858,19 +911,120 @@ fun MacTvLauncherApp() {
 }
 
 @Composable
-fun ClickableSystemWidget(text: String, alpha: Float, enabled: Boolean, onClick: () -> Unit) {
+fun StyledWidgetCard(
+    alpha: Float,
+    styleIdx: Int,
+    accentColor: Color = Color(0xFF0A84FF),
+    content: @Composable () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    val mod = when (styleIdx) {
+        1 -> Modifier
+            .clip(shape)
+            .background(Color(0xFF10101A).copy(alpha = (alpha + 0.25f).coerceAtMost(0.95f)))
+            .border(1.5.dp, Brush.horizontalGradient(listOf(accentColor, Color(0xFFBF5AF2))), shape)
+        2 -> Modifier
+            .clip(shape)
+            .background(Color.Transparent)
+        3 -> Modifier
+            .clip(shape)
+            .background(Color(0xFFF2F2F7).copy(alpha = (alpha + 0.25f).coerceAtMost(0.92f)))
+            .border(1.dp, Color(0x88FFFFFF), shape)
+        else -> Modifier
+            .clip(shape)
+            .background(Color(0xFF161620).copy(alpha = alpha))
+            .border(1.dp, Color(0x33FFFFFF), shape)
+    }
+
+    Box(
+        modifier = mod.padding(horizontal = 18.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
+    }
+}
+
+@Composable
+fun ClickableSystemWidget(text: String, alpha: Float, styleIdx: Int, enabled: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(18.dp)
+    val textColor = when {
+        focused && enabled -> Color.White
+        styleIdx == 3 -> Color(0xFF14141C)
+        else -> Color(0xFFE0E0FF)
+    }
+    val bgColor = when {
+        focused && enabled -> Color(0xFF0A84FF)
+        styleIdx == 2 -> Color.Transparent
+        styleIdx == 3 -> Color(0xFFF2F2F7).copy(alpha = (alpha + 0.25f).coerceAtMost(0.92f))
+        styleIdx == 1 -> Color(0xFF10101A).copy(alpha = (alpha + 0.25f).coerceAtMost(0.95f))
+        else -> Color(0xFF161620).copy(alpha = alpha)
+    }
+    val borderColor = when {
+        focused && enabled -> Color.White
+        styleIdx == 2 -> Color.Transparent
+        styleIdx == 1 -> Color(0xFF0A84FF)
+        else -> Color(0x33FFFFFF)
+    }
+
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(if (focused && enabled) Color(0xFF0A84FF) else Color(0xFF161620).copy(alpha = alpha))
-            .border(if (focused && enabled) 2.dp else 1.dp, if (focused && enabled) Color.White else Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+            .clip(shape)
+            .background(bgColor)
+            .border(if (focused && enabled) 2.dp else 1.dp, borderColor, shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(text, color = Color(0xFFE0E0FF), fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(text, color = textColor, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+fun WeatherCardWidget(weather: WeatherData, alpha: Float, styleIdx: Int) {
+    val shape = RoundedCornerShape(20.dp)
+    val textColor = if (styleIdx == 3) Color(0xFF14141C) else Color.White
+    val subColor = if (styleIdx == 3) Color(0xAA14141C) else Color(0xBBFFFFFF)
+
+    val bgMod = when (styleIdx) {
+        2 -> Modifier.clip(shape).background(Color.Transparent)
+        3 -> Modifier
+            .clip(shape)
+            .background(Color(0xFFF2F2F7).copy(alpha = (alpha + 0.25f).coerceAtMost(0.92f)))
+            .border(1.dp, Color(0x88FFFFFF), shape)
+        1 -> Modifier
+            .clip(shape)
+            .background(Color(0xFF10101A).copy(alpha = (alpha + 0.25f).coerceAtMost(0.95f)))
+            .border(1.5.dp, Brush.horizontalGradient(listOf(Color(0xFF0A84FF), Color(0xFFBF5AF2))), shape)
+        else -> {
+            val bgColors = when (weather.code) {
+                0 -> listOf(Color(0xFF1E88E5).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFFF57C00).copy(alpha = alpha))
+                1, 2 -> listOf(Color(0xFF283593).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF0288D1).copy(alpha = alpha))
+                61, 63, 65, 80, 81, 82, 95, 96, 99 -> listOf(Color(0xFF1A237E).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF37474F).copy(alpha = alpha))
+                71, 73, 75, 77, 85, 86 -> listOf(Color(0xFF37474F).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF546E7A).copy(alpha = alpha))
+                else -> listOf(Color(0xFF1A1A28).copy(alpha = (alpha + 0.1f).coerceAtMost(0.95f)), Color(0xFF26263A).copy(alpha = alpha))
+            }
+            Modifier
+                .clip(shape)
+                .background(Brush.horizontalGradient(bgColors))
+                .border(1.dp, Color(0x44FFFFFF), shape)
+        }
+    }
+
+    Row(
+        modifier = bgMod.padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(text = weather.icon, fontSize = 32.sp)
+        Column {
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(weather.temp, color = textColor, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text(weather.condition, color = textColor.copy(alpha = 0.9f), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
+            }
+            Text(weather.city, color = subColor, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
@@ -996,36 +1150,6 @@ fun FolderOverlay(
 }
 
 @Composable
-fun WeatherCardWidget(weather: WeatherData, alpha: Float) {
-    val bgColors = when (weather.code) {
-        0 -> listOf(Color(0xFF1E88E5).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFFF57C00).copy(alpha = alpha))
-        1, 2 -> listOf(Color(0xFF283593).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF0288D1).copy(alpha = alpha))
-        61, 63, 65, 80, 81, 82, 95, 96, 99 -> listOf(Color(0xFF1A237E).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF37474F).copy(alpha = alpha))
-        71, 73, 75, 77, 85, 86 -> listOf(Color(0xFF37474F).copy(alpha = (alpha + 0.15f).coerceAtMost(0.95f)), Color(0xFF546E7A).copy(alpha = alpha))
-        else -> listOf(Color(0xFF1A1A28).copy(alpha = (alpha + 0.1f).coerceAtMost(0.95f)), Color(0xFF26263A).copy(alpha = alpha))
-    }
-
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Brush.horizontalGradient(bgColors))
-            .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(20.dp))
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(text = weather.icon, fontSize = 32.sp)
-        Column {
-            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(weather.temp, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text(weather.condition, color = Color(0xEEFFFFFF), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
-            }
-            Text(weather.city, color = Color(0xBBFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-@Composable
 fun TopPillButton(text: String, enabled: Boolean, fastMode: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val scale = if (fastMode) {
@@ -1092,20 +1216,6 @@ fun SourcePickerDialog(sources: List<TvSourceItem>, onSelect: (TvSourceItem) -> 
             Spacer(Modifier.height(4.dp))
             SettingsButton("Закрыть", fullWidth = true, modifier = if (sources.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier, onClick = onClose)
         }
-    }
-}
-
-@Composable
-fun GlassWidget(alpha: Float, content: @Composable () -> Unit) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF161620).copy(alpha = alpha))
-            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp))
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        content()
     }
 }
 
@@ -1378,7 +1488,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v3.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v3.3", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
@@ -1410,6 +1520,11 @@ fun SettingsOverlay(
                 }, {
                     prefs.saveDockAlpha(config.dockAlpha + 0.1f); onConfigChanged()
                 })
+
+                SettingsButton("✨ Стиль виджетов: ${WIDGET_STYLE_NAMES.getOrElse(config.widgetStyleIndex) { WIDGET_STYLE_NAMES[0] }}", fullWidth = true) {
+                    prefs.saveWidgetStyleIndex((config.widgetStyleIndex + 1) % WIDGET_STYLE_NAMES.size)
+                    onConfigChanged()
+                }
 
                 SettingsButton("🌈 Тема фона: ${ThemeNames.getOrElse(config.themeIndex) { ThemeNames[0] }}", fullWidth = true) {
                     prefs.saveThemeIndex((config.themeIndex + 1) % ThemeNames.size)
@@ -1478,6 +1593,10 @@ fun SettingsOverlay(
 
                 SettingsButton(if (config.showSystemWidget) "⚡ Виджет ОЗУ, Wi-Fi и VPN: ВКЛ" else "⚡ Виджет ОЗУ, Wi-Fi и VPN: ВЫКЛ", fullWidth = true) {
                     prefs.saveShowSystemWidget(!config.showSystemWidget); onConfigChanged()
+                }
+
+                SettingsButton(if (config.showStorageWidget) "💾 Виджет памяти диска: ВКЛ" else "💾 Виджет памяти диска: ВЫКЛ", fullWidth = true) {
+                    prefs.saveShowStorageWidget(!config.showStorageWidget); onConfigChanged()
                 }
 
                 Spacer(Modifier.height(6.dp))
