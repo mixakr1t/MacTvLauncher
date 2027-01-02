@@ -92,6 +92,7 @@ data class LauncherConfig(
     val allAppsOrder: List<String>,
     val hiddenPackages: List<String>,
     val city: String,
+    val githubRepo: String,
     val fastMode: Boolean,
     val alwaysOnServer: Boolean,
     val nightDimming: Boolean,
@@ -135,6 +136,7 @@ class LauncherPrefs(private val context: Context) {
             allAppsOrder = orderList,
             hiddenPackages = hiddenList,
             city = prefs.getString("city", "Санкт-Петербург") ?: "Санкт-Петербург",
+            githubRepo = prefs.getString("github_repo", "") ?: "",
             fastMode = prefs.getBoolean("fast_mode", false),
             alwaysOnServer = prefs.getBoolean("always_on_server", false),
             nightDimming = prefs.getBoolean("night_dimming", false),
@@ -246,6 +248,11 @@ class LauncherPrefs(private val context: Context) {
 
     fun saveCity(city: String) {
         prefs.edit().putString("city", city.trim()).apply()
+    }
+
+    fun saveGithubRepo(repo: String) {
+        val clean = repo.trim().removePrefix("https://github.com/").removePrefix("http://github.com/").trim('/')
+        prefs.edit().putString("github_repo", clean).apply()
     }
 
     fun saveFastMode(enabled: Boolean) {
@@ -402,6 +409,7 @@ class LauncherPrefs(private val context: Context) {
             put("apps_order", c.allAppsOrder.joinToString(","))
             put("hidden", c.hiddenPackages.joinToString(","))
             put("city", c.city)
+            put("github_repo", c.githubRepo)
             put("fast_mode", c.fastMode)
             put("always_on_server", c.alwaysOnServer)
             put("night_dimming", c.nightDimming)
@@ -431,6 +439,7 @@ class LauncherPrefs(private val context: Context) {
                 if (j.has("apps_order")) putString("apps_order", j.optString("apps_order"))
                 if (j.has("hidden")) putString("hidden", j.optString("hidden"))
                 if (j.has("city")) putString("city", j.optString("city", "Санкт-Петербург"))
+                if (j.has("github_repo")) putString("github_repo", j.optString("github_repo", ""))
                 if (j.has("fast_mode")) putBoolean("fast_mode", j.optBoolean("fast_mode"))
                 if (j.has("always_on_server")) putBoolean("always_on_server", j.optBoolean("always_on_server"))
                 if (j.has("night_dimming")) putBoolean("night_dimming", j.optBoolean("night_dimming"))
@@ -455,6 +464,64 @@ class LauncherPrefs(private val context: Context) {
     }
 }
 
+fun downloadLatestGithubApk(repo: String, dstFile: File): Pair<Boolean, String> {
+    if (repo.isBlank() || !repo.contains("/")) {
+        return false to "Укажи репозиторий в формате user/repo"
+    }
+    return try {
+        val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
+        val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10000
+            readTimeout = 15000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "MacTvLauncher/3.0")
+        }
+        if (conn.responseCode != 200) {
+            return false to "Релиз не найден (HTTP ${conn.responseCode})"
+        }
+        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val assets = json.optJSONArray("assets") ?: return false to "В релизе нет файлов"
+        var apkUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val a = assets.getJSONObject(i)
+            val name = a.optString("name")
+            if (name.endsWith(".apk", ignoreCase = true)) {
+                apkUrl = a.optString("browser_download_url")
+                break
+            }
+        }
+        if (apkUrl.isNullOrBlank()) return false to "В релизе не найден .apk файл"
+
+        var currentUrl = apkUrl
+        var downloaded = false
+        repeat(5) {
+            if (downloaded) return@repeat
+            val dlConn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15000
+                readTimeout = 60000
+                setRequestProperty("User-Agent", "MacTvLauncher/3.0")
+            }
+            val code = dlConn.responseCode
+            if (code in 300..399) {
+                currentUrl = dlConn.getHeaderField("Location") ?: return false to "Ошибка редиректа"
+                dlConn.disconnect()
+            } else if (code == 200) {
+                dlConn.inputStream.use { input ->
+                    FileOutputStream(dstFile).use { output -> input.copyTo(output) }
+                }
+                downloaded = true
+            } else {
+                dlConn.disconnect()
+                return false to "Ошибка скачивания (HTTP $code)"
+            }
+        }
+        if (downloaded) true to (json.optString("tag_name", "обновление")) else false to "Не удалось скачать APK"
+    } catch (e: Exception) {
+        false to "Ошибка сети: ${e.message}"
+    }
+}
+
 fun installApkFile(context: Context, apkFile: File) {
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
@@ -473,7 +540,7 @@ private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
             instanceFollowRedirects = false
             connectTimeout = 10000
             readTimeout = 12000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/2.9")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/3.0")
         }
         val code = conn.responseCode
         if (code in 300..399) {
@@ -662,7 +729,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/2.9")
+        setRequestProperty("User-Agent", "MacTvLauncher/3.0")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
