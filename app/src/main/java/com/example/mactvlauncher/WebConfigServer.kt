@@ -177,27 +177,9 @@ class WebConfigServer(
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK")
             }
 
-            if (session.uri == "/ota-update") {
-                val repoInput = params["githubRepo"]?.firstOrNull()?.trim().orEmpty()
-                if (repoInput.isNotBlank()) prefs.saveGithubRepo(repoInput)
-                val repo = prefs.load().githubRepo
-                val dst = File(context.cacheDir, "ota_update.apk")
-                WebServerManager.showTvNotification(context, "⏳ Качаю обнову с GitHub...")
-                val (ok, msg) = downloadLatestGithubApk(repo, dst)
-                if (ok) {
-                    WebServerManager.showTvNotification(context, "✅ Скачано ($msg), запускаю установку")
-                    onInstallApk(dst)
-                    return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "OK: $msg")
-                } else {
-                    WebServerManager.showTvNotification(context, "❌ $msg")
-                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain; charset=utf-8", msg)
-                }
-            }
-
             when (session.uri) {
                 "/save" -> {
                     params["city"]?.firstOrNull()?.let { prefs.saveCity(it) }
-                    params["githubRepo"]?.firstOrNull()?.let { prefs.saveGithubRepo(it) }
                     params["iconSize"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveIconSize(it) }
                     params["maxDock"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveMaxDockApps(it) }
                     params["dockAlpha"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveDockAlpha(it / 100f) }
@@ -269,6 +251,8 @@ class WebConfigServer(
                 "/random-wallpaper" -> {
                     if (downloadRandomWallpaperSync(prefs)) {
                         onConfigUpdated()
+                    } else {
+                        WebServerManager.showTvNotification(context, "❌ Не удалось загрузить обои")
                     }
                 }
                 "/upload-custom-random" -> {
@@ -770,15 +754,8 @@ class WebConfigServer(
                 </div>
             </div>
 
-            <!-- OTA, ДИСК, APK И БЭКАП (вкладка Система) -->
+            <!-- ДИСК, APK И БЭКАП (вкладка Система) -->
             <div id="tab-system-extra" class="tab-pane">
-                <div class="card">
-                    <p class="card-title">🔄 Обновление по воздуху (GitHub)</p>
-                    <input type="text" id="githubRepoInput" value="${escapeJs(cfg.githubRepo)}" placeholder="логин/MacTvLauncher">
-                    <button type="button" class="btn purple" id="otaBtn" onclick="runOtaUpdate()">🚀 Скачать и установить обнову</button>
-                    <div id="otaStatus" class="muted" style="margin-top:8px;">Берёт .apk из последнего Release в твоём репозитории</div>
-                </div>
-
                 <div class="card">
                     <p class="card-title"><span>💾 Память телевизора</span><span>$usedPct% занято</span></p>
                     <div class="muted">$storageText</div>
@@ -846,28 +823,6 @@ class WebConfigServer(
                         body: body
                     }).catch(function() {
                         alert('Нет связи с ТВ. Проверь, включён ли тумблер «Веб-сервер всегда (24/7)»');
-                    });
-                }
-
-                function runOtaUpdate() {
-                    var repo = document.getElementById('githubRepoInput').value.trim();
-                    var st = document.getElementById('otaStatus');
-                    var btn = document.getElementById('otaBtn');
-                    if (!repo) { st.innerText = 'Впиши логин/репозиторий (напр. user/MacTvLauncher)'; return; }
-                    btn.disabled = true;
-                    st.innerText = '⏳ Качаю APK с GitHub на телевизор...';
-                    fetch('/ota-update', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        body: 'githubRepo=' + encodeURIComponent(repo)
-                    }).then(function(r) {
-                        return r.text().then(function(t) { return { ok: r.ok, text: t }; });
-                    }).then(function(res) {
-                        btn.disabled = false;
-                        st.innerText = res.ok ? ('✅ ' + res.text + ' — подтверди на экране ТВ') : ('❌ ' + res.text);
-                    }).catch(function() {
-                        btn.disabled = false;
-                        st.innerText = '❌ Потеряна связь с ТВ';
                     });
                 }
 
