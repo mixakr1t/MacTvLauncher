@@ -536,14 +536,23 @@ fun installApkFile(context: Context, apkFile: File) {
     } catch (_: Exception) {}
 }
 
+fun uninstallApp(context: Context, packageName: String) {
+    try {
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {}
+}
+
 private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
     var currentUrl = startUrl
     repeat(5) {
         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
-            connectTimeout = 5000
-            readTimeout = 8000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/3.0")
+            connectTimeout = 8000
+            readTimeout = 12000
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         }
         try {
             val code = conn.responseCode
@@ -567,14 +576,28 @@ private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
     return null
 }
 
+private fun fetchOfficialBingWallpaperUrl(): String? {
+    return try {
+        val idx = (0..7).random()
+        val mkt = listOf("en-US", "de-DE", "ja-JP", "fr-FR").random()
+        val apiUrl = "https://www.bing.com/HPImageArchive.aspx?format=js&idx=$idx&n=1&mkt=$mkt"
+        val jsonStr = httpGet(apiUrl)
+        val arr = JSONObject(jsonStr).optJSONArray("images") ?: return null
+        if (arr.length() == 0) return null
+        val path = arr.getJSONObject(0).optString("url")
+        if (path.isBlank()) null else "https://www.bing.com$path"
+    } catch (_: Exception) {
+        null
+    }
+}
+
 fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
     val seed = System.currentTimeMillis()
-    val idx = (0..7).random()
-    val sources = listOf(
-        "https://picsum.photos/1920/1080?random=$seed",
-        "https://bing.biturl.top/?resolution=1920&format=image&index=$idx&mkt=en-US",
-        "https://loremflickr.com/1920/1080/landscape,nature?lock=${seed % 10000}"
-    )
+    val sources = buildList {
+        fetchOfficialBingWallpaperUrl()?.let { add(it) }
+        add("https://picsum.photos/1920/1080?random=$seed")
+        add("https://loremflickr.com/1920/1080/landscape,nature?lock=${seed % 10000}")
+    }
     for (url in sources) {
         try {
             val bmp = downloadBitmapWithRedirects(url) ?: continue
@@ -697,13 +720,31 @@ fun getSystemStatsText(context: Context): String {
     return "⚡ $net$vpnBadge • ОЗУ ${usedMb}/${totalMb} МБ"
 }
 
-fun cleanRamMemory(context: Context): Int {
+fun cleanRamMemory(context: Context): Pair<Int, Int> {
     val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
     val before = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.availMem
+
+    var killedCount = 0
+    try {
+        val pm = context.packageManager
+        val packages = pm.getInstalledApplications(0)
+        for (appInfo in packages) {
+            val pkg = appInfo.packageName
+            if (pkg == context.packageName) continue
+            if (pkg.startsWith("com.android.systemui") || pkg.startsWith("com.google.android.tvlauncher")) continue
+            runCatching {
+                am.killBackgroundProcesses(pkg)
+                killedCount++
+            }
+        }
+    } catch (_: Exception) {}
+
     System.gc()
     Runtime.getRuntime().gc()
+
     val after = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.availMem
-    return ((after - before) / (1024 * 1024)).toInt().coerceAtLeast(0)
+    val freedMb = ((after - before) / (1024 * 1024)).toInt().coerceAtLeast(0)
+    return freedMb to killedCount
 }
 
 fun getStorageStats(): Triple<Double, Double, Int> {
@@ -738,7 +779,7 @@ private fun httpGet(urlStr: String): String {
         connectTimeout = 8000
         readTimeout = 8000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "MacTvLauncher/3.0")
+        setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
     }
     return conn.inputStream.bufferedReader().use { it.readText() }
 }
