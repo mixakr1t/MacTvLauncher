@@ -10,16 +10,20 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 class WebServerForegroundService : Service() {
 
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
         private const val CHANNEL_ID = "mactv_remote_channel"
         private const val NOTIF_ID = 101
+        @Volatile var isRunning = false
 
         fun start(context: Context) {
+            if (isRunning) return
             val intent = Intent(context, WebServerForegroundService::class.java)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -39,8 +43,9 @@ class WebServerForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         startAsForeground()
-        acquireWifiLock()
+        acquireLocks()
         WebServerManager.start(applicationContext)
     }
 
@@ -51,10 +56,15 @@ class WebServerForegroundService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         try {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Exception) {}
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
         wifiLock = null
+        wakeLock = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -94,10 +104,17 @@ class WebServerForegroundService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun acquireWifiLock() {
+    private fun acquireLocks() {
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MacTvLauncher:RemoteLock")?.apply {
+            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MacTvLauncher:WifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+        try {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MacTvLauncher:CpuLock")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }
