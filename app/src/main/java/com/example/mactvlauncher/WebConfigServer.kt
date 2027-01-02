@@ -188,6 +188,13 @@ class WebConfigServer(
                         }
                     }
                     "launch" -> if (value.isNotBlank()) launchApp(context, value)
+                    "uninstall" -> if (value.isNotBlank()) uninstallApp(context, value)
+                    "boost" -> {
+                        val (freed, _) = cleanRamMemory(context)
+                        val msg = if (freed > 0) "🚀 Ускорено! Освобождено ~$freed МБ ОЗУ" else "🚀 Фоновые процессы очищены"
+                        WebServerManager.showTvNotification(context, msg)
+                        return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", msg)
+                    }
                     "sleep" -> WebServerManager.setSleepTimer(context, value.toIntOrNull() ?: 0)
                     "notify" -> if (value.isNotBlank()) WebServerManager.showTvNotification(context, "📩 $value")
                 }
@@ -389,7 +396,7 @@ class WebConfigServer(
 
         val dockJs = cfg.dockPackages.joinToString(",") { pkg -> """"${escapeJs(pkg)}"""" }
 
-        val renameOptions = apps.joinToString("") { app ->
+        val appSelectOptions = apps.joinToString("") { app ->
             """<option value="${escapeJs(app.packageName)}">${escapeJs(app.name)}</option>"""
         }
 
@@ -543,7 +550,7 @@ class WebConfigServer(
                 .inline-row input { margin-bottom: 0; flex: 1; }
                 .inline-row button { width: auto; padding: 0 16px; flex-shrink: 0; }
 
-                .storage-bar { height: 8px; border-radius: 6px; background: #262634; overflow: hidden; margin-top: 8px; }
+                .storage-bar { height: 8px; border-radius: 6px; background: #262634; overflow: hidden; margin-top: 8px; margin-bottom: 12px; }
                 .storage-fill { height: 100%; background: linear-gradient(90deg, #0a84ff, #30d158); border-radius: 6px; }
 
                 .wp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
@@ -615,7 +622,7 @@ class WebConfigServer(
             <div class="topbar">
                 <div>
                     <h1>MacTV Control</h1>
-                    <div class="topbar-sub">v3.1 • $wpModeLabel</div>
+                    <div class="topbar-sub">v3.2 • $wpModeLabel</div>
                 </div>
                 $remoteBadge
             </div>
@@ -762,7 +769,7 @@ class WebConfigServer(
                 <div class="card">
                     <p class="card-title">✏️ Переименовать приложение</p>
                     <form action="/rename-app" method="POST">
-                        <select name="pkg">$renameOptions</select>
+                        <select name="pkg">$appSelectOptions</select>
                         <input type="text" name="newName" placeholder="Новое имя (пусто — сбросить)">
                         <button class="btn secondary" type="submit">Сохранить название</button>
                     </form>
@@ -779,12 +786,20 @@ class WebConfigServer(
                 </div>
             </div>
 
-            <!-- ДИСК, APK И БЭКАП (вкладка Система) -->
+            <!-- УСКОРЕНИЕ, УДАЛЕНИЕ, APK И БЭКАП (вкладка Система) -->
             <div id="tab-system-extra" class="tab-pane">
                 <div class="card">
-                    <p class="card-title"><span>💾 Память телевизора</span><span>$usedPct% занято</span></p>
+                    <p class="card-title"><span>💾 Память и Ускорение ТВ</span><span>$usedPct% занято</span></p>
                     <div class="muted">$storageText</div>
                     <div class="storage-bar"><div class="storage-fill" style="width:$usedPct%"></div></div>
+                    <button type="button" class="btn purple" id="boostBtn" onclick="boostTv()">🚀 Ускорить ТВ (очистить ОЗУ)</button>
+                    <div id="boostStatus" class="muted" style="margin-top:8px;">Закрывает фоновые процессы и освобождает память</div>
+                </div>
+
+                <div class="card">
+                    <p class="card-title">🗑 Удалить приложение с ТВ</p>
+                    <select id="uninstallSelect">$appSelectOptions</select>
+                    <button type="button" class="btn danger" onclick="uninstallSelectedApp()">🗑 Удалить выбранное приложение</button>
                 </div>
 
                 <div class="card">
@@ -842,13 +857,37 @@ class WebConfigServer(
                 function sendRemote(action, value) {
                     var body = 'action=' + encodeURIComponent(action);
                     if (value !== undefined) body += '&value=' + encodeURIComponent(value);
-                    fetch('/remote', {
+                    return fetch('/remote', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                         body: body
                     }).catch(function() {
                         alert('Нет связи с ТВ. Проверь, включён ли тумблер «Веб-сервер всегда (24/7)»');
                     });
+                }
+
+                function boostTv() {
+                    var st = document.getElementById('boostStatus');
+                    st.innerText = '⏳ Чищу фоновые процессы...';
+                    fetch('/remote', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: 'action=boost'
+                    }).then(function(r) { return r.text(); }).then(function(txt) {
+                        st.innerText = txt;
+                    }).catch(function() {
+                        st.innerText = '❌ Нет связи с ТВ';
+                    });
+                }
+
+                function uninstallSelectedApp() {
+                    var sel = document.getElementById('uninstallSelect');
+                    var pkg = sel.value;
+                    var name = sel.options[sel.selectedIndex].text;
+                    if (!pkg) return;
+                    if (confirm('Отправить запрос на удаление «' + name + '» на телевизор?')) {
+                        sendRemote('uninstall', pkg);
+                    }
                 }
 
                 function setSleep(min) {
