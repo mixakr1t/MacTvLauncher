@@ -1,11 +1,13 @@
 package com.example.mactvlauncher
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.widget.Toast
 import fi.iki.elonen.NanoHTTPD
@@ -83,9 +85,16 @@ object WebServerManager {
         val r = Runnable {
             sleepTimerEndMs = 0L
             val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
-            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
-            MacTvRemoteService.instance?.pressHome()
+            val now = SystemClock.uptimeMillis()
+            am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            if (MacTvRemoteService.instance?.pressHome() != true) {
+                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { appCtx.startActivity(homeIntent) }
+            }
             showTvNotification(appCtx, "😴 Таймер сна сработал")
         }
         sleepRunnable = r
@@ -100,12 +109,13 @@ object WebServerManager {
     }
 
     fun showTvNotification(context: Context, text: String) {
+        val appCtx = context.applicationContext
         mainHandler.post {
             val svc = MacTvRemoteService.instance
             if (svc != null) {
                 svc.showBigOverlayMessage(text)
-            } else {
-                Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
+            } else if (!showBigOverlayDirect(appCtx, text)) {
+                Toast.makeText(appCtx, text, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -157,11 +167,26 @@ class WebConfigServer(
                     "vol_down" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                     "mute" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
                     "play_pause" -> {
-                        am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-                        am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                        val now = SystemClock.uptimeMillis()
+                        am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
+                        am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
                     }
-                    "back" -> MacTvRemoteService.instance?.pressBack()
-                    "home" -> MacTvRemoteService.instance?.pressHome()
+                    "back" -> {
+                        val ok = MacTvRemoteService.instance?.pressBack() == true
+                        if (!ok) {
+                            WebServerManager.showTvNotification(context, "⚠️ Включи MacTV Пульт в Спец. возможностях")
+                        }
+                    }
+                    "home" -> {
+                        val ok = MacTvRemoteService.instance?.pressHome() == true
+                        if (!ok) {
+                            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                                addCategory(Intent.CATEGORY_HOME)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            runCatching { context.startActivity(homeIntent) }
+                        }
+                    }
                     "launch" -> if (value.isNotBlank()) launchApp(context, value)
                     "sleep" -> WebServerManager.setSleepTimer(context, value.toIntOrNull() ?: 0)
                     "notify" -> if (value.isNotBlank()) WebServerManager.showTvNotification(context, "📩 $value")
@@ -590,7 +615,7 @@ class WebConfigServer(
             <div class="topbar">
                 <div>
                     <h1>MacTV Control</h1>
-                    <div class="topbar-sub">v3.0 • $wpModeLabel</div>
+                    <div class="topbar-sub">v3.1 • $wpModeLabel</div>
                 </div>
                 $remoteBadge
             </div>
