@@ -49,9 +49,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -454,9 +456,10 @@ fun MacTvLauncherApp() {
                         enabled = homeInteractive && !isDockReorderMode,
                         onClick = {
                             scope.launch {
-                                val freed = cleanRamMemory(context)
+                                ramToastText = "⏳ Ускоряю..."
+                                val (freed, _) = withContext(Dispatchers.IO) { cleanRamMemory(context) }
                                 systemText = getSystemStatsText(context)
-                                ramToastText = if (freed > 0) "🧹 Освобождено ~$freed МБ ОЗУ" else "✨ Память оптимизирована"
+                                ramToastText = if (freed > 0) "🚀 Освобождено ~$freed МБ ОЗУ" else "🚀 Фоновые процессы очищены"
                                 delay(2500)
                                 ramToastText = null
                             }
@@ -1375,7 +1378,7 @@ fun SettingsOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("MacTV v3.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("MacTV v3.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Image(bitmap = qrBitmap, contentDescription = "QR", modifier = Modifier.size(180.dp).clip(RoundedCornerShape(14.dp)))
                 Text(url, color = Color(0xFF64B5F6), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(serverStatus, color = Color(0xFFB0B0C0), fontSize = 12.sp)
