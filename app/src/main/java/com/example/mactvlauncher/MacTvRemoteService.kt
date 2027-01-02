@@ -12,6 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.LinearLayout
 import android.widget.TextView
 
 class MacTvRemoteService : AccessibilityService() {
@@ -50,28 +51,7 @@ class MacTvRemoteService : AccessibilityService() {
             val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return@post
             removeCurrentOverlay()
 
-            val density = resources.displayMetrics.density
-            val padH = (44 * density).toInt()
-            val padV = (28 * density).toInt()
-
-            val bg = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 28 * density
-                setColor(Color.parseColor("#EB14141E"))
-                setStroke((2 * density).toInt(), Color.parseColor("#990A84FF"))
-            }
-
-            val tv = TextView(this).apply {
-                this.text = text
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                background = bg
-                setPadding(padH, padV, padH, padV)
-                maxWidth = (resources.displayMetrics.widthPixels * 0.82f).toInt()
-            }
-
+            val card = buildStyledTvOverlayCard(this, text)
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -85,9 +65,19 @@ class MacTvRemoteService : AccessibilityService() {
             }
 
             try {
-                wm.addView(tv, params)
-                currentOverlayView = tv
-                val r = Runnable { removeCurrentOverlay() }
+                card.alpha = 0f
+                card.scaleX = 0.9f
+                card.scaleY = 0.9f
+                wm.addView(card, params)
+                currentOverlayView = card
+                card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(240).start()
+
+                val r = Runnable {
+                    val v = currentOverlayView ?: return@Runnable
+                    v.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(220).withEndAction {
+                        removeCurrentOverlay()
+                    }.start()
+                }
                 removeOverlayRunnable = r
                 mainHandler.postDelayed(r, durationMs)
             } catch (_: Exception) {}
