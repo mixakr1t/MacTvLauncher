@@ -12,13 +12,26 @@ android {
         applicationId = "com.example.mactvlauncher"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 30
+        versionName = "3.0"
+    }
+
+    signingConfigs {
+        create("mactv") {
+            storeFile = file("mactv.keystore")
+            storePassword = "123456"
+            keyAlias = "mactv"
+            keyPassword = "123456"
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("mactv")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("mactv")
         }
     }
 
