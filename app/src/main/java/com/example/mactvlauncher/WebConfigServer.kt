@@ -7,8 +7,6 @@ import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.view.KeyEvent
 import android.widget.Toast
 import fi.iki.elonen.NanoHTTPD
 import java.io.File
@@ -84,10 +82,7 @@ object WebServerManager {
         sleepTimerEndMs = System.currentTimeMillis() + minutes * 60_000L
         val r = Runnable {
             sleepTimerEndMs = 0L
-            val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val now = SystemClock.uptimeMillis()
-            am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-            am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            dispatchPlayPauseRobust(appCtx)
             if (MacTvRemoteService.instance?.pressHome() != true) {
                 val homeIntent = Intent(Intent.ACTION_MAIN).apply {
                     addCategory(Intent.CATEGORY_HOME)
@@ -138,6 +133,19 @@ class WebConfigServer(
                 resp.addHeader("Content-Disposition", "attachment; filename=\"mactv-backup.json\"")
                 return resp
             }
+            if (session.uri == "/widget-template") {
+                val sample = """
+                {
+                  "icon": "🔥",
+                  "title": "Мой виджет",
+                  "subtitle": "Загружен через JSON",
+                  "accentHex": "#30D158"
+                }
+                """.trimIndent()
+                val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", sample)
+                resp.addHeader("Content-Disposition", "attachment; filename=\"mactv-widget.json\"")
+                return resp
+            }
             if (session.uri == "/custom-wp") {
                 val name = session.parameters["name"]?.firstOrNull().orEmpty()
                 if (name.isNotBlank() && !name.contains("/") && !name.contains("..")) {
@@ -166,11 +174,7 @@ class WebConfigServer(
                     "vol_up" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                     "vol_down" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                     "mute" -> am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
-                    "play_pause" -> {
-                        val now = SystemClock.uptimeMillis()
-                        am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
-                        am?.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
-                    }
+                    "play_pause" -> dispatchPlayPauseRobust(context)
                     "back" -> {
                         val ok = MacTvRemoteService.instance?.pressBack() == true
                         if (!ok) {
@@ -216,6 +220,7 @@ class WebConfigServer(
                     params["maxDock"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveMaxDockApps(it) }
                     params["dockAlpha"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveDockAlpha(it / 100f) }
                     params["themeIndex"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveThemeIndex(it) }
+                    params["widgetStyleIndex"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveWidgetStyleIndex(it) }
                     params["autoLaunchPackage"]?.firstOrNull()?.let { prefs.saveAutoLaunchPackage(it) }
                     params["wallpaperIntervalMin"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveWallpaperIntervalMin(it) }
                     params["ambientTimeoutMin"]?.firstOrNull()?.toIntOrNull()?.let { prefs.saveAmbientTimeoutMin(it) }
@@ -224,6 +229,7 @@ class WebConfigServer(
                     prefs.saveShowClock(params["showClock"] != null)
                     prefs.saveShowSeconds(params["showSeconds"] != null)
                     prefs.saveShowSystemWidget(params["showSystemWidget"] != null)
+                    prefs.saveShowStorageWidget(params["showStorageWidget"] != null)
                     prefs.saveShowDockLabels(params["showDockLabels"] != null)
                     prefs.saveFastMode(params["fastMode"] != null)
                     prefs.saveAlwaysOnServer(params["alwaysOnServer"] != null)
@@ -234,6 +240,34 @@ class WebConfigServer(
                         prefs.saveDock(list)
                     }
                     onConfigUpdated()
+                }
+                "/add-widget" -> {
+                    val icon = params["wIcon"]?.firstOrNull()?.trim().orEmpty().ifBlank { "✨" }
+                    val title = params["wTitle"]?.firstOrNull()?.trim().orEmpty()
+                    val subtitle = params["wSub"]?.firstOrNull()?.trim().orEmpty()
+                    val accent = params["wAccent"]?.firstOrNull()?.trim().orEmpty().ifBlank { "#0A84FF" }
+                    if (title.isNotBlank()) {
+                        val current = prefs.load().customWidgets.toMutableList()
+                        current.add(CustomWidget("w_${System.currentTimeMillis()}", icon, title, subtitle, accent))
+                        prefs.saveCustomWidgets(current.takeLast(6))
+                        onConfigUpdated()
+                    }
+                }
+                "/delete-widget" -> {
+                    val id = params["widgetId"]?.firstOrNull().orEmpty()
+                    if (id.isNotBlank()) {
+                        prefs.saveCustomWidgets(prefs.load().customWidgets.filterNot { it.id == id })
+                        onConfigUpdated()
+                    }
+                }
+                "/upload-widget" -> {
+                    val tempPath = files["widgetFile"]
+                    if (tempPath != null) {
+                        val text = runCatching { File(tempPath).readText() }.getOrNull()
+                        if (text != null && prefs.importCustomWidgetFromJson(text)) {
+                            onConfigUpdated()
+                        }
+                    }
                 }
                 "/rename-app" -> {
                     val pkg = params["pkg"]?.firstOrNull().orEmpty()
@@ -408,6 +442,27 @@ class WebConfigServer(
             }
         }
 
+        val widgetStyleOptions = WIDGET_STYLE_NAMES.mapIndexed { idx, name ->
+            val sel = if (cfg.widgetStyleIndex == idx) "selected" else ""
+            """<option value="$idx" $sel>$name</option>"""
+        }.joinToString("")
+
+        val customWidgetsListHtml = if (cfg.customWidgets.isEmpty()) {
+            """<div class="muted" style="margin-bottom:10px;">Своих виджетов пока нет — создай ниже или загрузи JSON</div>"""
+        } else {
+            cfg.customWidgets.joinToString("") { w ->
+                """
+                <div class="app-item" style="margin-bottom:7px;border-left:4px solid ${escapeJs(w.accentHex)};">
+                    <span>${escapeJs(w.icon)} <b>${escapeJs(w.title)}</b> <span class="muted">${escapeJs(w.subtitle)}</span></span>
+                    <form action="/delete-widget" method="POST" style="margin:0;">
+                        <input type="hidden" name="widgetId" value="${escapeJs(w.id)}">
+                        <button type="submit" class="mini-btn del">✕</button>
+                    </form>
+                </div>
+                """.trimIndent()
+            }
+        }
+
         val ambientOptions = AMBIENT_TIMEOUTS.joinToString("") { min ->
             val sel = if (cfg.ambientTimeoutMin == min) "selected" else ""
             """<option value="$min" $sel>${formatAmbientTimeout(min)}</option>"""
@@ -550,6 +605,7 @@ class WebConfigServer(
                 .inline-row input { margin-bottom: 0; flex: 1; }
                 .inline-row button { width: auto; padding: 0 16px; flex-shrink: 0; }
 
+                .grid-2 { display: grid; grid-template-columns: 76px 1fr; gap: 8px; }
                 .storage-bar { height: 8px; border-radius: 6px; background: #262634; overflow: hidden; margin-top: 8px; margin-bottom: 12px; }
                 .storage-fill { height: 100%; background: linear-gradient(90deg, #0a84ff, #30d158); border-radius: 6px; }
 
@@ -622,7 +678,7 @@ class WebConfigServer(
             <div class="topbar">
                 <div>
                     <h1>MacTV Control</h1>
-                    <div class="topbar-sub">v3.2 • $wpModeLabel</div>
+                    <div class="topbar-sub">v3.3 • $wpModeLabel</div>
                 </div>
                 $remoteBadge
             </div>
@@ -718,8 +774,11 @@ class WebConfigServer(
                 <!-- ВКЛАДКА 4: СИСТЕМА -->
                 <div id="tab-system" class="tab-pane">
                     <div class="card">
-                        <p class="card-title">🎨 Внешний вид и Ночь</p>
+                        <p class="card-title">🎨 Внешний вид и Дизайн виджетов</p>
                         <div class="swatches">$themeSwatches</div>
+
+                        <p class="card-title" style="margin-top:8px;">✨ Стиль виджетов</p>
+                        <select name="widgetStyleIndex">$widgetStyleOptions</select>
 
                         <div class="slider-block">
                             <div class="slider-head"><span>Размер иконок</span><span class="slider-val" id="szVal">${cfg.iconSizeDp} px</span></div>
@@ -752,6 +811,7 @@ class WebConfigServer(
                         <label class="row-toggle"><span>🕒 Часы и дата</span><span class="switch"><input type="checkbox" name="showClock" ${if (cfg.showClock) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>⏱ Секунды</span><span class="switch"><input type="checkbox" name="showSeconds" ${if (cfg.showSeconds) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>⚡ Виджет ОЗУ, Wi-Fi и VPN</span><span class="switch"><input type="checkbox" name="showSystemWidget" ${if (cfg.showSystemWidget) "checked" else ""}><span class="slider-sw"></span></span></label>
+                        <label class="row-toggle"><span>💾 Виджет памяти диска</span><span class="switch"><input type="checkbox" name="showStorageWidget" ${if (cfg.showStorageWidget) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>🌐 Веб-сервер всегда (24/7)</span><span class="switch"><input type="checkbox" name="alwaysOnServer" ${if (cfg.alwaysOnServer) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <label class="row-toggle"><span>🚀 Режим «Ракета»</span><span class="switch"><input type="checkbox" name="fastMode" ${if (cfg.fastMode) "checked" else ""}><span class="slider-sw"></span></span></label>
                         <p class="card-title" style="margin-top:14px;">⚡ Автозапуск при старте</p>
@@ -786,8 +846,37 @@ class WebConfigServer(
                 </div>
             </div>
 
-            <!-- УСКОРЕНИЕ, УДАЛЕНИЕ, APK И БЭКАП (вкладка Система) -->
+            <!-- СВОИ ВИДЖЕТЫ, УСКОРЕНИЕ, УДАЛЕНИЕ, APK И БЭКАП (вкладка Система) -->
             <div id="tab-system-extra" class="tab-pane">
+                <div class="card">
+                    <p class="card-title"><span>🧩 Свои виджеты на экран ТВ</span><span>${cfg.customWidgets.size}/6</span></p>
+                    $customWidgetsListHtml
+                    <form action="/add-widget" method="POST" style="margin-bottom:12px;">
+                        <div class="grid-2">
+                            <input type="text" name="wIcon" value="✨" placeholder="Иконка">
+                            <input type="text" name="wTitle" placeholder="Заголовок (напр. Заметка)" required>
+                        </div>
+                        <input type="text" name="wSub" placeholder="Текст виджета">
+                        <select name="wAccent">
+                            <option value="#0A84FF">🔵 Синий акцент</option>
+                            <option value="#30D158">🟢 Зелёный акцент</option>
+                            <option value="#BF5AF2">🟣 Фиолетовый акцент</option>
+                            <option value="#FF9F0A">🟠 Оранжевый акцент</option>
+                            <option value="#FF453A">🔴 Красный акцент</option>
+                        </select>
+                        <button class="btn secondary" type="submit">➕ Добавить виджет на ТВ</button>
+                    </form>
+
+                    <p class="card-title" style="margin-top:14px;">📤 Загрузить виджет файлом (JSON)</p>
+                    <form action="/upload-widget" method="POST" enctype="multipart/form-data">
+                        <label class="file-box">
+                            <input type="file" name="widgetFile" accept=".json,application/json" required style="width:100%;color:#fff;">
+                        </label>
+                        <button class="btn secondary" type="submit">⬆️ Загрузить виджет (JSON)</button>
+                    </form>
+                    <a class="btn secondary" href="/widget-template" style="margin-top:8px;opacity:0.8;">⬇️ Скачать шаблон виджета (JSON)</a>
+                </div>
+
                 <div class="card">
                     <p class="card-title"><span>💾 Память и Ускорение ТВ</span><span>$usedPct% занято</span></p>
                     <div class="muted">$storageText</div>
