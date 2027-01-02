@@ -7,16 +7,26 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
 import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.TextView
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -356,7 +366,7 @@ class LauncherPrefs(private val context: Context) {
             }
             bumpWallpaperVersion()
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
@@ -455,6 +465,66 @@ class LauncherPrefs(private val context: Context) {
     }
 }
 
+private var directOverlayView: View? = null
+private var directOverlayRunnable: Runnable? = null
+private val directOverlayHandler = Handler(Looper.getMainLooper())
+
+fun showBigOverlayDirect(context: Context, text: String, durationMs: Long = 5000L): Boolean {
+    if (!Settings.canDrawOverlays(context)) return false
+    return try {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
+        directOverlayRunnable?.let { directOverlayHandler.removeCallbacks(it) }
+        directOverlayView?.let { runCatching { wm.removeView(it) } }
+        directOverlayView = null
+
+        val density = context.resources.displayMetrics.density
+        val padH = (48 * density).toInt()
+        val padV = (30 * density).toInt()
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 28 * density
+            setColor(Color.parseColor("#F012121C"))
+            setStroke((3 * density).toInt(), Color.parseColor("#CC0A84FF"))
+        }
+
+        val tv = TextView(context).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = bg
+            setPadding(padH, padV, padH, padV)
+            maxWidth = (context.resources.displayMetrics.widthPixels * 0.84f).toInt()
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        wm.addView(tv, params)
+        directOverlayView = tv
+        val r = Runnable {
+            directOverlayView?.let { runCatching { wm.removeView(it) } }
+            directOverlayView = null
+        }
+        directOverlayRunnable = r
+        directOverlayHandler.postDelayed(r, durationMs)
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
 fun installApkFile(context: Context, apkFile: File) {
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
@@ -468,13 +538,12 @@ fun installApkFile(context: Context, apkFile: File) {
 
 private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
     var currentUrl = startUrl
-    repeat(6) {
+    repeat(5) {
         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
-            connectTimeout = 12000
-            readTimeout = 20000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            setRequestProperty("Accept", "image/jpeg,image/png,image/*,*/*")
+            connectTimeout = 5000
+            readTimeout = 8000
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Android TV) MacTvLauncher/3.0")
         }
         try {
             val code = conn.responseCode
@@ -484,7 +553,10 @@ private fun downloadBitmapWithRedirects(startUrl: String): Bitmap? {
             } else if (code == 200) {
                 val bytes = conn.inputStream.use { it.readBytes() }
                 if (bytes.isEmpty()) return null
-                return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             } else {
                 return null
             }
@@ -499,23 +571,21 @@ fun downloadRandomWallpaperSync(prefs: LauncherPrefs): Boolean {
     val seed = System.currentTimeMillis()
     val idx = (0..7).random()
     val sources = listOf(
-        "https://picsum.photos/seed/$seed/1920/1080",
+        "https://picsum.photos/1920/1080?random=$seed",
         "https://bing.biturl.top/?resolution=1920&format=image&index=$idx&mkt=en-US",
         "https://loremflickr.com/1920/1080/landscape,nature?lock=${seed % 10000}"
     )
     for (url in sources) {
         try {
             val bmp = downloadBitmapWithRedirects(url) ?: continue
-            val scaled = Bitmap.createScaledBitmap(bmp, 1920, 1080, true)
             val dst = prefs.getWallpaperFile()
             FileOutputStream(dst).use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
             }
             bmp.recycle()
-            scaled.recycle()
             prefs.saveWallpaperMode(WP_MODE_INTERNET_RANDOM)
             return true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             continue
         }
     }
